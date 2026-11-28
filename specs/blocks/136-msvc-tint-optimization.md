@@ -78,7 +78,7 @@ Phase Review checked `tint_shim`, abseil, and SPIRV-Tools too (Release `MaxSpeed
 `AnySuitable`), and Debug still `Disabled`.
 
 Bench, median, `--reps 15`, against Dawn built from source with its own CMake
-(`C:/Users/kiguc/workspace/C/dawn`, commit `20734e3dea`):
+(a separate Dawn checkout, commit `20734e3dea`):
 
 | Case | yawgpu before | yawgpu after | Dawn | after / Dawn |
 |---|---:|---:|---:|---:|

@@ -97,7 +97,7 @@ initialized + its deps fetched** (`git submodule update --init third_party/dawn`
 then `tools/fetch_dawn_dependencies.py`; see `specs/reference/dependencies.md`);
 without it `yawgpu-tint` is a non-functional stub. Shader-compiler issues are fixed
 in the `yawgpu-tint` shim or upstream in Dawn/Tint; yawgpu has no naga dependency,
-so `../wgpu` is not part of the build.
+so a wgpu checkout is not part of the build.
 
 ## Code conventions
 
@@ -152,6 +152,13 @@ Full process: `specs/reference/workflow.md` → "Phase Review".
 - No credentials, signing material, or device-specific secrets committed.
 - `.gitignore`: `target/`, `.claude/`, local test transcripts.
 - Generated bindings are build artifacts (`$OUT_DIR`), not committed.
+- **No local or sibling paths in committed files.** No absolute home or
+  temp-directory path, no `../<checkout>` reference to a repository outside
+  this one (name the project instead), and no agent session trailer in a file
+  or commit message.
+- **Run `tools/hygiene.sh` once per Phase Review, before the final full
+  gate** — the scans above plus `cargo audit` on `Cargo.lock`. Claude runs
+  it by hand (no git hook); a hit is fixed, not skipped.
 
 ## Tooling — sandbox
 

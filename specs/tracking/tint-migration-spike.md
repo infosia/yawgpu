@@ -8,7 +8,7 @@ with Tint** (Dawn's WGSL compiler, the CTS oracle's compiler) as yawgpu's shader
 frontend? This spike de-risks the *feasibility* unknowns. It does NOT commit to
 the migration — that's a separate A-vs-B decision (below).
 
-Spike lives OUTSIDE the yawgpu repo at `../tint-spike/` (throwaway, not committed).
+Spike lives OUTSIDE the yawgpu repo in a `tint-spike` directory (throwaway, not committed).
 Dawn/Tint source: a full Dawn checkout. Built on this M2.
 
 ## What the spike proved (all measured)

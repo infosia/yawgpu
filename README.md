@@ -238,7 +238,7 @@ toolchain for Tint automatically — it only needs the NDK location
 ```sh
 rustup target add aarch64-linux-android
 
-export ANDROID_NDK_HOME=/path/to/ndk           # e.g. ~/Library/Android/sdk/ndk/30.0.14904198
+export ANDROID_NDK_HOME=/path/to/ndk           # e.g. $HOME/Library/Android/sdk/ndk/30.0.14904198
 export NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 export NDK_SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/sysroot"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"

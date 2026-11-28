@@ -7,7 +7,7 @@ Vulkan verifications", Vulkan-related items only: clip-distances
 The ETC2 / ASTC probes E8 / E9 (`specs/tracking/texture-compression-vulkan.md`)
 stayed hardware-blocked here — desktop NVIDIA does not expose those families in
 Vulkan — and were closed on the Mac (MoltenVK / Apple M2) on 2026-09-23. Host: Windows 11, NVIDIA RTX 5060 Ti, native Vulkan driver,
-`VK_LAYER_KHRONOS_validation`; CTS: `../webgpu-native-cts` (`2f0fb9f`).
+`VK_LAYER_KHRONOS_validation`; CTS: webgpu-native-cts (`2f0fb9f`).
 
 ## Problem
 

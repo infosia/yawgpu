@@ -72,7 +72,7 @@ burst of output fills the stdout pipe buffer and **blocks on `write()` until
 codex reads it 30 s later** (pipe back-pressure). This throttles throughput
 ~100×: a `cargo test --workspace` that runs in ~25 s when executed freely
 (Claude's Bash, the user's terminal) took **30–73 min** inside codex purely
-from this drain — root-caused 2026-06-17 from `~/.codex/sessions` receipts
+from this drain — root-caused 2026-06-17 from the Codex session receipts
 (the build "Finished" at +2.5 min; the remaining ~70 min was 30 s polls
 trickling test output). It is **not** build/link time (a full cold build is
 ~17 s here) and **not** cargo lock contention (all actors share `./target`
@@ -150,17 +150,39 @@ issues that a context-primed reviewer rationalizes away.
    Re-run the full gate (`cargo test --workspace` +
    `cargo clippy --workspace --all-targets -- -D warnings`) after each
    severity tier.
-4. **Gate.** Phase cannot be marked COMPLETE while any **CRITICAL** or
-   **MAJOR** finding is open. **MINOR** may be deferred only with an
-   explicit written rationale logged in the area's `tracking/<topic>.md`
-   (and a rule/Defer marker if it maps to one).
+4. **Gate.** Run `tools/hygiene.sh` (see "Hygiene and dependency audit");
+   on exit 0, run the final full gate. A hygiene hit is fixed and the
+   script re-run before the full gate starts. Phase cannot be marked
+   COMPLETE while any **CRITICAL** or **MAJOR** finding is open, or while
+   `tools/hygiene.sh` or the full gate fails. **MINOR** may be deferred
+   only with an explicit written rationale logged in the area's
+   `tracking/<topic>.md` (and a rule/Defer marker if it maps to one).
 5. **Log.** The area's `tracking/<topic>.md` records: the finding list
    with severities + file:line, triage decisions, the fix commits, and
-   the final gate result. Commit per "Version control", naming the review
-   in the subject, e.g. `fix(hal/vulkan): Block 107 Phase Review — <fixes>`.
+   the final gate result (hygiene + full gate). Commit per "Version
+   control", naming the review in the subject, e.g.
+   `fix(hal/vulkan): Block 107 Phase Review — <fixes>`.
 
 The Clean Review reviewer is a throwaway subagent per phase (no memory of
 previous phases beyond what the diff shows); this is deliberate.
+
+### Hygiene and dependency audit
+
+Phase Review step 4 runs `tools/hygiene.sh` once, before the final full
+gate. Claude runs it by hand; it is not a git hook and not a per-commit
+step. `cargo install cargo-audit --locked` provides the audit step.
+
+| Check | Fails on |
+|---|---|
+| Local path | an absolute home / temp-directory path in a tracked or unignored file |
+| Reference outside the repository | a `../` reference whose target is not in this repository: it leaves the repository root, or its first path component exists neither where the `../` steps lead from the file's directory nor in any directory above that |
+| Agent session trailer | a trailer or session URL in a file or in any existing commit message |
+| `cargo audit` | a RustSec vulnerability advisory against `Cargo.lock`, or `cargo-audit` missing / unable to fetch the advisory database |
+
+The submodule (`third_party/dawn`) and binary files are outside the scan. A
+hit is fixed in the file; a `cargo audit` advisory is resolved by a
+dependency bump (or, when no fix exists, an `--ignore` entry with a written
+rationale in `.cargo/audit.toml`).
 
 ## Version control
 
