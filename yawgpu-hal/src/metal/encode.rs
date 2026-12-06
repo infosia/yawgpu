@@ -2399,6 +2399,18 @@ fn encode_render_vertex_buffer(
     Ok(())
 }
 
+fn draw_is_empty(draw: &HalDraw) -> bool {
+    match draw {
+        HalDraw::Direct { instance_count, .. } => *instance_count == 0,
+        HalDraw::Indexed {
+            index_count,
+            instance_count,
+            ..
+        } => *index_count == 0 || *instance_count == 0,
+        HalDraw::Indirect { .. } | HalDraw::IndexedIndirect { .. } => false,
+    }
+}
+
 fn encode_render_draw(
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     index_buffer: Option<&HalBoundIndexBuffer>,
@@ -2412,15 +2424,20 @@ fn encode_render_draw(
             instance_count,
             first_vertex,
             first_instance,
-        } => unsafe {
-            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                map_primitive_topology(topology),
-                to_ns(u64::from(first_vertex))?,
-                to_ns(u64::from(vertex_count))?,
-                to_ns(u64::from(instance_count))?,
-                to_ns(u64::from(first_instance))?,
-            );
-        },
+        } => {
+            if draw_is_empty(&draw) {
+                return Ok(());
+            }
+            unsafe {
+                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    map_primitive_topology(topology),
+                    to_ns(u64::from(first_vertex))?,
+                    to_ns(u64::from(vertex_count))?,
+                    to_ns(u64::from(instance_count))?,
+                    to_ns(u64::from(first_instance))?,
+                );
+            }
+        }
         HalDraw::Indexed {
             index_count,
             instance_count,
@@ -2429,13 +2446,17 @@ fn encode_render_draw(
             first_instance,
         } => {
             let (buffer, index_type, index_offset) = metal_index_buffer(index_buffer, first_index)?;
+            let index_offset = to_ns(index_offset)?;
+            if draw_is_empty(&draw) {
+                return Ok(());
+            }
             unsafe {
                 encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
                     map_primitive_topology(topology),
                     to_ns(u64::from(index_count))?,
                     index_type,
                     buffer,
-                    to_ns(index_offset)?,
+                    index_offset,
                     to_ns(u64::from(instance_count))?,
                     base_vertex as isize,
                     to_ns(u64::from(first_instance))?,
@@ -2521,6 +2542,81 @@ mod tests {
     };
 
     #[test]
+    fn direct_and_indexed_draws_skip_empty_counts() {
+        for (count, instance_count, direct_empty, indexed_empty) in [
+            (0, 0, true, true),
+            (0, 1, false, true),
+            (3, 0, true, true),
+            (3, 1, false, false),
+        ] {
+            let direct = HalDraw::Direct {
+                vertex_count: count,
+                instance_count,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            let indexed = HalDraw::Indexed {
+                index_count: count,
+                instance_count,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+            };
+            assert_eq!(draw_is_empty(&direct), direct_empty, "{direct:?}");
+            assert_eq!(draw_is_empty(&indexed), indexed_empty, "{indexed:?}");
+        }
+    }
+
+    #[test]
+    fn draw_skip_agrees_with_occlusion_query_bookkeeping() {
+        for (count, instance_count) in [(0, 0), (0, 1), (3, 0), (3, 1)] {
+            let direct = HalDraw::Direct {
+                vertex_count: count,
+                instance_count,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            let command = HalRenderPassCommand::Draw {
+                vertex_count: count,
+                instance_count,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            assert_eq!(
+                draw_is_empty(&direct),
+                !render_command_draws(&command),
+                "{direct:?}"
+            );
+
+            let indexed = HalDraw::Indexed {
+                index_count: count,
+                instance_count,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+            };
+            let command = HalRenderPassCommand::DrawIndexed {
+                index_count: count,
+                instance_count,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+            };
+            assert_eq!(
+                draw_is_empty(&indexed),
+                !render_command_draws(&command),
+                "{indexed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_draws_are_never_classified_as_empty() {
+        assert!(!draw_is_empty(&HalDraw::Indirect { offset: 0 }));
+        assert!(!draw_is_empty(&HalDraw::IndexedIndirect { offset: 0 }));
+    }
+
+    #[test]
     fn pass_timestamp_descriptor_indices_use_the_pool_offset_and_disable_absent_samples() {
         let skip = MTLCounterDontSample;
         for (beginning, end, compute, mock_blit) in [
@@ -2575,8 +2671,8 @@ mod tests {
             buffer: HalBuffer::Noop(buffer),
             offset: 0,
         };
-        let draw = |instance_count| Draw {
-            vertex_count: 3,
+        let draw = |vertex_count, instance_count| Draw {
+            vertex_count,
             instance_count,
             first_vertex: 0,
             first_instance: 0,
@@ -2589,8 +2685,9 @@ mod tests {
             first_instance: 0,
         };
         let cases = [
-            (draw(1), true),
-            (draw(0), false),
+            (draw(3, 1), true),
+            (draw(3, 0), false),
+            (draw(0, 1), true),
             (draw_indexed(3, 1), true),
             (draw_indexed(3, 0), false),
             (draw_indexed(0, 1), false),

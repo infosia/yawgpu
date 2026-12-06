@@ -204,3 +204,33 @@ whenever the physical device supports it.
   `pass=2014 skip=305 warn=0 fail=0 crash=0` before and after, non-pass set
   diff empty (MoltenVK on the M2 satisfies the rule, so the advertisement is
   unchanged there).
+
+## 2026-12-06 — `drawIndexed(0, …)` aborts under Metal API validation (Block 172)
+
+**Reported by:** subscript-render (fixture `rec-10-geometry-pixels`, frame `empty`),
+against `80e3c63`, `metal` release build, Apple M2.
+
+**Symptom.** With `MTL_DEBUG_LAYER=1` (Xcode's default in a debug scheme), an empty mesh
+drawn with `drawIndexed(0, 1, …)` aborts the process:
+`drawIndexedPrimitives … indexCount(0) must be non-zero`. Without the layer it succeeds.
+
+**Root cause.** `encode_render_draw` (`yawgpu-hal/src/metal/encode.rs`) passed every
+direct/indexed count to Metal unchanged. WebGPU defines a zero count as a valid no-op;
+Metal validation rejects a zero index count.
+
+**Fix.** Block 172 (`specs/blocks/172-metal-zero-count-draws.md`): skip the native draw
+for a direct draw with `instance_count == 0` and an indexed draw with `index_count == 0`
+or `instance_count == 0`, after the draw state and index buffer are applied — the Dawn
+`CommandBufferMTL.mm` rule. The skip equals the occlusion-query "did draw" predicate,
+which a unit test asserts. Vulkan and GLES define zero counts as no-ops and are unchanged.
+
+**Verification.**
+- The report's C reproducer, under `MTL_DEBUG_LAYER=1`: `indexed`, `direct` and `control`
+  each exit 0 with no uncaptured error (`indexed` exited 134 before the fix).
+- `yawgpu/tests/e2e_metal_zero_count_draw.rs` (new, 7/7 under `MTL_DEBUG_LAYER=1`): zero
+  index / vertex / instance counts, zero GPU-side indirect counts, an indexed bundle
+  draw, and an occlusion query around only empty draws resolving to 0; each followed by
+  a real draw whose 16 fragments and green pixels are read back. Before the fix the run
+  aborted with the report's assertion.
+- `yawgpu-hal --features metal --lib` 224 passed; `e2e_metal_draw` 3/3; Noop workspace
+  suite green; clippy and fmt clean.
