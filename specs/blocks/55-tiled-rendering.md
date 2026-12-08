@@ -435,8 +435,9 @@ defined when a real backend implementation lands.
     wire each target's blend / write-mask / format into the correct flat
     slot (Metal's `colorAttachments[i]` and Vulkan's
     `PipelineColorBlendStateCreateInfo.attachments[i]`).
-  - `depth_stencil` may be `Some(...)` when the subpass declares
-    `uses_depth_stencil = true`; the HAL pipeline carries the depth
+  - `depth_stencil` may be `Some(...)` only when the subpass declares
+    `uses_depth_stencil = true`, and its format must equal the layout's
+    depth-stencil attachment format (Block 174 R4); the HAL pipeline carries the depth
     pixel format (Metal `MTLRenderPipelineDescriptor.depthAttachmentPixelFormat`,
     Vulkan `vk::PipelineDepthStencilStateCreateInfo`) plus write-enable
     / compare-op / (optional) stencil-ops / depth bias. The encoder

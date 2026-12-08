@@ -107,5 +107,5 @@ content (Block 173)".
   exit 0 with the same pixel and 0 validation messages.
 - Under `MTL_DEBUG_LAYER=1` all three Metal runs, the default one included, abort in
   `setRenderPipelineState:` (a subpass pipeline leaves the color formats of slots it
-  neither writes nor reads `Invalid`); that defect predates this block and is tracked
-  separately.
+  neither writes nor reads `Invalid`); that defect predates this block and is fixed by
+  Block 174.

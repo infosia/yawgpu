@@ -910,42 +910,34 @@ impl Device {
         if self.is_lost() {
             return RenderPipeline::new_subpass(descriptor, true, None, None).0;
         }
+        let pass_layout = descriptor.pass_layout.descriptor();
         let mut resolved = None;
         let error = if let Some(message) = descriptor.error.clone() {
             Some(message)
-        } else {
-            if descriptor.pass_layout.is_error() {
-                Some("subpass render pipeline pass layout must not be an error layout".to_owned())
-            } else if descriptor.subpass_index as usize
-                >= descriptor.pass_layout.descriptor().subpasses.len()
-            {
-                Some("subpass render pipeline subpassIndex is out of range".to_owned())
-            } else {
-                let subpass_color_attachment_indices = descriptor
-                    .pass_layout
-                    .descriptor()
-                    .subpasses
-                    .get(descriptor.subpass_index as usize)
-                    .map(|subpass| subpass.color_attachment_indices.as_slice());
-                let result = resolve_render_pipeline_descriptor_for_source(
+        } else if descriptor.pass_layout.is_error() {
+            Some("subpass render pipeline pass layout must not be an error layout".to_owned())
+        } else if let Some(subpass) = pass_layout.subpasses.get(descriptor.subpass_index as usize) {
+            let result = resolve_render_pipeline_descriptor_for_source(
+                &descriptor.base,
+                self.limits(),
+                &self.inner.features,
+                Some(&subpass.color_attachment_indices),
+                pipeline_id,
+            )
+            .and_then(|parts| {
+                validate_subpass_pipeline_has_no_immediates(
                     &descriptor.base,
-                    self.limits(),
-                    &self.inner.features,
-                    subpass_color_attachment_indices,
-                    pipeline_id,
-                )
-                .and_then(|parts| {
-                    validate_subpass_pipeline_has_no_immediates(
-                        &descriptor.base,
-                        &parts.0,
-                        parts.1.as_deref(),
-                    )?;
-                    Ok(parts)
-                });
-                let error = result.as_ref().err().cloned();
-                resolved = Some(result);
-                error
-            }
+                    &parts.0,
+                    parts.1.as_deref(),
+                )?;
+                validate_subpass_pipeline_depth_stencil(&descriptor.base, pass_layout, subpass)?;
+                Ok(parts)
+            });
+            let error = result.as_ref().err().cloned();
+            resolved = Some(result);
+            error
+        } else {
+            Some("subpass render pipeline subpassIndex is out of range".to_owned())
         };
         let is_error = error.is_some();
         descriptor.error = error.clone();

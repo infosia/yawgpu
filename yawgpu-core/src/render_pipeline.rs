@@ -23,7 +23,7 @@ use crate::sampler::*;
 use crate::shader::*;
 #[cfg(feature = "tiled")]
 use crate::subpass::{
-    compute_subpass_color_slots, hal_subpass_pass_layout, SubpassPassLayout,
+    compute_subpass_color_slots, hal_subpass_pass_layout, SubpassLayoutDesc, SubpassPassLayout,
     SubpassPassLayoutDescriptor, DEPTH_STENCIL_ATTACHMENT_INDEX,
 };
 use crate::texture::*;
@@ -897,6 +897,35 @@ pub(crate) fn validate_subpass_pipeline_has_no_immediates(
                 return Err(MESSAGE.to_owned());
             }
         }
+    }
+    Ok(())
+}
+
+/// Validates that any explicit depth-stencil state matches the subpass attachment.
+#[cfg(feature = "tiled")]
+pub(crate) fn validate_subpass_pipeline_depth_stencil(
+    descriptor: &RenderPipelineDescriptor,
+    pass_layout: &SubpassPassLayoutDescriptor,
+    subpass: &SubpassLayoutDesc,
+) -> Result<(), String> {
+    let Some(depth_stencil) = descriptor.depth_stencil else {
+        return Ok(());
+    };
+    if !subpass.uses_depth_stencil {
+        return Err(
+            "subpass render pipeline depthStencil requires a subpass that uses the depth-stencil attachment"
+                .to_owned(),
+        );
+    }
+    if pass_layout
+        .depth_stencil_attachment
+        .map(|attachment| attachment.format)
+        != Some(depth_stencil.format)
+    {
+        return Err(
+            "subpass render pipeline depthStencil format must match the pass layout depth-stencil attachment format"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -2082,14 +2111,14 @@ fn hal_subpass_render_pipeline_descriptor(
         .map(|&(_, source_attachment)| source_attachment)
         .filter(|&source_attachment| source_attachment != DEPTH_STENCIL_ATTACHMENT_INDEX)
         .max();
-    let Some(max_color_slot) = max_written_slot.max(max_input_slot) else {
-        hal.color_targets.clear();
-        return Ok(hal);
+    let span = if let Some(max_color_slot) = max_written_slot.max(max_input_slot) {
+        usize::try_from(max_color_slot)
+            .map_err(|_| "subpass color attachment slot is too large".to_owned())?
+            .checked_add(1)
+            .ok_or_else(|| "subpass color attachment slot count overflows".to_owned())?
+    } else {
+        0
     };
-    let span = usize::try_from(max_color_slot)
-        .map_err(|_| "subpass color attachment slot is too large".to_owned())?
-        .checked_add(1)
-        .ok_or_else(|| "subpass color attachment slot count overflows".to_owned())?;
     let flat_targets = fragment.targets.len() > subpass.color_attachment_indices.len();
     let mut color_targets = vec![None; span];
     if flat_targets {
@@ -2107,22 +2136,61 @@ fn hal_subpass_render_pipeline_descriptor(
         }
     }
     if matches!(backend, HalBackend::Metal) {
-        for &(_, source_attachment) in subpass_color_slots {
-            if source_attachment == DEPTH_STENCIL_ATTACHMENT_INDEX {
-                continue;
+        // Metal uses one encoder for the whole pass, so each pipeline must
+        // declare all bound formats while only writing its own color slots.
+        for (slot, target) in color_targets.iter_mut().enumerate() {
+            if !subpass.color_attachment_indices.contains(&(slot as u32)) {
+                *target = None;
             }
-            let slot = usize::try_from(source_attachment)
-                .map_err(|_| "subpass input attachment slot is too large".to_owned())?;
-            let attachment = pass_layout.color_attachments.get(slot).ok_or_else(|| {
-                "subpass input attachment source color slot is out of range".to_owned()
-            })?;
+        }
+        let pass_color_slots = pass_layout
+            .subpasses
+            .iter()
+            .flat_map(|subpass| subpass.color_attachment_indices.iter().copied());
+        let input_color_slots = subpass_color_slots
+            .iter()
+            .map(|&(_, source_attachment)| source_attachment)
+            .filter(|&source_attachment| source_attachment != DEPTH_STENCIL_ATTACHMENT_INDEX);
+        for slot in pass_color_slots.chain(input_color_slots) {
+            let slot = slot as usize;
+            let attachment = pass_layout
+                .color_attachments
+                .get(slot)
+                .ok_or_else(|| "subpass color attachment slot is out of range".to_owned())?;
             if slot >= color_targets.len() {
                 color_targets.resize(slot + 1, None);
             }
-            color_targets[slot] = Some(HalColorTargetState {
+            color_targets[slot].get_or_insert_with(|| HalColorTargetState {
                 format: hal_texture_format(attachment.format),
                 blend: None,
                 write_mask: 0,
+            });
+        }
+        if hal.depth_stencil.is_none()
+            && pass_layout
+                .subpasses
+                .iter()
+                .any(|subpass| subpass.uses_depth_stencil)
+        {
+            hal.depth_stencil = pass_layout.depth_stencil_attachment.map(|attachment| {
+                let stencil_face = HalStencilFaceState {
+                    compare: HalCompareFunction::Always,
+                    fail_op: HalStencilOperation::Keep,
+                    depth_fail_op: HalStencilOperation::Keep,
+                    pass_op: HalStencilOperation::Keep,
+                };
+                HalDepthStencilState {
+                    format: hal_texture_format(attachment.format),
+                    depth_write_enabled: false,
+                    depth_compare: HalCompareFunction::Always,
+                    stencil_front: stencil_face,
+                    stencil_back: stencil_face,
+                    stencil_read_mask: 0,
+                    stencil_write_mask: 0,
+                    depth_bias: 0,
+                    depth_bias_slope_scale: 0.0,
+                    depth_bias_clamp: 0.0,
+                }
             });
         }
     }
@@ -4908,6 +4976,343 @@ fn fs(input: FsIn) -> @location(0) vec4f {{
             hal.color_targets[1].map(|target| target.format),
             Some(hal_texture_format(rgba8_unorm()))
         );
+    }
+
+    #[cfg(feature = "tiled")]
+    fn two_subpass_pipeline_layout() -> SubpassPassLayoutDescriptor {
+        SubpassPassLayoutDescriptor {
+            color_attachments: [
+                rgba8_unorm(),
+                TextureFormat::from_raw(TextureFormat::RGBA16_FLOAT),
+                TextureFormat::from_raw(TextureFormat::BGRA8_UNORM),
+            ]
+            .into_iter()
+            .map(|format| AttachmentLayout {
+                format,
+                sample_count: 1,
+            })
+            .collect(),
+            depth_stencil_attachment: None,
+            subpasses: vec![
+                SubpassLayoutDesc {
+                    color_attachment_indices: vec![0, 1],
+                    uses_depth_stencil: false,
+                    input_attachments: Vec::new(),
+                },
+                SubpassLayoutDesc {
+                    color_attachment_indices: vec![2],
+                    uses_depth_stencil: false,
+                    input_attachments: (0..2)
+                        .map(|slot| SubpassInputAttachment {
+                            group: 0,
+                            binding: slot,
+                            source_subpass: 0,
+                            source_attachment: slot,
+                        })
+                        .collect(),
+                },
+            ],
+            dependencies: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn hal_subpass_render_pipeline_descriptor_declares_metal_pass_color_formats() {
+        let device = noop_device();
+        let descriptor = render_pipeline_descriptor(render_shader_module(&device));
+        let pass_layout = two_subpass_pipeline_layout();
+        let color_target = |slot: usize, write_mask| {
+            Some(HalColorTargetState {
+                format: hal_texture_format(pass_layout.color_attachments[slot].format),
+                blend: None,
+                write_mask,
+            })
+        };
+
+        for (subpass_index, backend, expected) in [
+            (
+                0,
+                HalBackend::Metal,
+                vec![
+                    color_target(0, 0x5),
+                    color_target(1, 0x5),
+                    color_target(2, 0),
+                ],
+            ),
+            (
+                1,
+                HalBackend::Metal,
+                vec![color_target(0, 0), color_target(1, 0), color_target(2, 0x5)],
+            ),
+            (
+                0,
+                HalBackend::Vulkan,
+                vec![color_target(0, 0x5), color_target(1, 0x5)],
+            ),
+            (
+                1,
+                HalBackend::Vulkan,
+                vec![None, None, color_target(2, 0x5)],
+            ),
+        ] {
+            let mut descriptor = descriptor.clone();
+            let fragment = descriptor.fragment.as_mut().expect("fragment");
+            fragment.targets = pass_layout.subpasses[subpass_index as usize]
+                .color_attachment_indices
+                .iter()
+                .map(|&slot| ColorTargetState {
+                    format: pass_layout.color_attachments[slot as usize].format,
+                    blend: None,
+                    write_mask: 0x5,
+                })
+                .collect();
+            fragment.target_count = fragment.targets.len();
+            let hal = hal_subpass_render_pipeline_descriptor(
+                &descriptor,
+                &[],
+                &pass_layout,
+                subpass_index,
+                &compute_subpass_color_slots(&pass_layout, subpass_index),
+                backend,
+            )
+            .expect("HAL subpass descriptor");
+            assert_eq!(
+                hal.color_targets, expected,
+                "{backend:?} subpass {subpass_index}"
+            );
+        }
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn hal_subpass_render_pipeline_descriptor_overrides_unwritten_flat_metal_targets() {
+        let device = noop_device();
+        let module = render_shader_module_with_fragment_location(&device, 2);
+        let mut descriptor = render_pipeline_descriptor(module);
+        let mut pass_layout = two_subpass_pipeline_layout();
+        pass_layout.subpasses[1].input_attachments.clear();
+        let format = |slot: usize| pass_layout.color_attachments[slot].format;
+        let fragment = descriptor.fragment.as_mut().expect("fragment");
+        fragment.targets = [format(2), format(1), format(2)]
+            .into_iter()
+            .map(|format| ColorTargetState {
+                format,
+                blend: None,
+                write_mask: 0x5,
+            })
+            .collect();
+        fragment.target_count = fragment.targets.len();
+
+        let hal = hal_subpass_render_pipeline_descriptor(
+            &descriptor,
+            &[],
+            &pass_layout,
+            1,
+            &compute_subpass_color_slots(&pass_layout, 1),
+            HalBackend::Metal,
+        )
+        .expect("HAL subpass descriptor");
+        let expected = [0, 0, 0x5]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, write_mask)| {
+                Some(HalColorTargetState {
+                    format: hal_texture_format(format(slot)),
+                    blend: None,
+                    write_mask,
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(hal.color_targets, expected);
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn hal_subpass_render_pipeline_descriptor_declares_metal_pass_depth_format() {
+        let device = noop_device();
+        let mut descriptor = render_pipeline_descriptor(render_shader_module(&device));
+        let mut pass_layout = two_subpass_pipeline_layout();
+        pass_layout.subpasses[0].color_attachment_indices.clear();
+        pass_layout.subpasses[1].input_attachments.clear();
+        let color_format = pass_layout.color_attachments[2].format;
+        descriptor.fragment.as_mut().expect("fragment").targets[0].format = color_format;
+        let format = TextureFormat::from_raw(TextureFormat::DEPTH24_PLUS_STENCIL8);
+        pass_layout.depth_stencil_attachment = Some(AttachmentLayout {
+            format,
+            sample_count: 1,
+        });
+        pass_layout.subpasses[0].uses_depth_stencil = true;
+
+        let hal = |descriptor: &RenderPipelineDescriptor, subpass_index, backend| {
+            hal_subpass_render_pipeline_descriptor(
+                descriptor,
+                &[],
+                &pass_layout,
+                subpass_index,
+                &compute_subpass_color_slots(&pass_layout, subpass_index),
+                backend,
+            )
+            .expect("HAL subpass descriptor")
+        };
+
+        let depth = hal(&descriptor, 1, HalBackend::Metal)
+            .depth_stencil
+            .expect("Metal pass depth-stencil state");
+        assert_eq!(
+            depth.format,
+            yawgpu_hal::HalTextureFormat::Depth24PlusStencil8
+        );
+        assert!(!depth.depth_write_enabled);
+        assert!(matches!(depth.depth_compare, HalCompareFunction::Always));
+        for face in [depth.stencil_front, depth.stencil_back] {
+            assert!(matches!(face.compare, HalCompareFunction::Always));
+            assert!(matches!(face.fail_op, HalStencilOperation::Keep));
+            assert!(matches!(face.depth_fail_op, HalStencilOperation::Keep));
+            assert!(matches!(face.pass_op, HalStencilOperation::Keep));
+        }
+        assert_eq!(depth.stencil_read_mask, 0);
+        assert_eq!(depth.stencil_write_mask, 0);
+        assert_eq!(depth.depth_bias, 0);
+        assert_eq!(depth.depth_bias_slope_scale, 0.0);
+        assert_eq!(depth.depth_bias_clamp, 0.0);
+        assert!(hal(&descriptor, 1, HalBackend::Vulkan)
+            .depth_stencil
+            .is_none());
+
+        descriptor.depth_stencil = Some(DepthStencilState {
+            format,
+            depth_compare: Some(CompareFunction::Less),
+            depth_bias: 2,
+            ..depth_stencil_state()
+        });
+        let fragment = descriptor.fragment.as_mut().expect("fragment");
+        fragment.targets.clear();
+        fragment.target_count = 0;
+        let depth_only_hal = hal(&descriptor, 0, HalBackend::Metal);
+        assert_eq!(
+            depth_only_hal.color_targets,
+            vec![
+                None,
+                None,
+                Some(HalColorTargetState {
+                    format: hal_texture_format(color_format),
+                    blend: None,
+                    write_mask: 0,
+                }),
+            ]
+        );
+        let depth = depth_only_hal
+            .depth_stencil
+            .expect("explicit pipeline depth-stencil state");
+        assert_eq!(depth.format, hal_texture_format(format));
+        assert!(depth.depth_write_enabled);
+        assert!(matches!(depth.depth_compare, HalCompareFunction::Less));
+        assert_eq!(depth.stencil_read_mask, u32::MAX);
+        assert_eq!(depth.stencil_write_mask, u32::MAX);
+        assert_eq!(depth.depth_bias, 2);
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn hal_subpass_render_pipeline_descriptor_declares_metal_pass_stencil_format() {
+        let device = noop_device();
+        let descriptor = render_pipeline_descriptor(render_shader_module(&device));
+        let mut pass_layout = valid_two_subpass_deferred_layout_descriptor();
+        pass_layout.depth_stencil_attachment = Some(subpass_attachment_layout(
+            TextureFormat::from_raw(TextureFormat::STENCIL8),
+        ));
+        pass_layout.subpasses[0].uses_depth_stencil = true;
+
+        let hal = hal_subpass_render_pipeline_descriptor(
+            &descriptor,
+            &[],
+            &pass_layout,
+            1,
+            &compute_subpass_color_slots(&pass_layout, 1),
+            HalBackend::Metal,
+        )
+        .expect("HAL subpass descriptor");
+        let depth = hal.depth_stencil.expect("Metal pass depth-stencil state");
+        assert_eq!(depth.format, yawgpu_hal::HalTextureFormat::Stencil8);
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn hal_subpass_render_pipeline_descriptor_ignores_unused_metal_depth_attachment() {
+        let device = noop_device();
+        let descriptor = render_pipeline_descriptor(render_shader_module(&device));
+        let mut pass_layout = two_subpass_pipeline_layout();
+        pass_layout.depth_stencil_attachment = Some(AttachmentLayout {
+            format: depth32_float(),
+            sample_count: 1,
+        });
+
+        let hal = hal_subpass_render_pipeline_descriptor(
+            &descriptor,
+            &[],
+            &pass_layout,
+            1,
+            &compute_subpass_color_slots(&pass_layout, 1),
+            HalBackend::Metal,
+        )
+        .expect("HAL subpass descriptor");
+        assert!(hal.depth_stencil.is_none());
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn subpass_render_pipeline_validates_depth_stencil_compatibility() {
+        let device = noop_device();
+        let mut layout_descriptor = valid_two_subpass_deferred_layout_descriptor();
+        layout_descriptor.depth_stencil_attachment =
+            Some(subpass_attachment_layout(depth32_float()));
+        layout_descriptor.subpasses[0].uses_depth_stencil = true;
+        let pass_layout = Arc::new(device.create_subpass_pass_layout(layout_descriptor));
+        assert!(!pass_layout.is_error());
+        let base = render_pipeline_descriptor(render_shader_module(&device));
+
+        for (subpass_index, format, expected) in [
+            (
+                1,
+                Some(depth32_float()),
+                Some(concat!(
+                    "subpass render pipeline depthStencil requires a subpass ",
+                    "that uses the depth-stencil attachment"
+                )),
+            ),
+            (
+                0,
+                Some(TextureFormat::from_raw(TextureFormat::DEPTH24_PLUS)),
+                Some(concat!(
+                    "subpass render pipeline depthStencil format must match ",
+                    "the pass layout depth-stencil attachment format"
+                )),
+            ),
+            (0, Some(depth32_float()), None),
+            (0, None, None),
+        ] {
+            let mut base = base.clone();
+            base.depth_stencil = format.map(|format| DepthStencilState {
+                format,
+                ..depth_stencil_state()
+            });
+            device.push_error_scope(ErrorFilter::Validation);
+            let pipeline = device.create_subpass_render_pipeline(SubpassRenderPipelineDescriptor {
+                base,
+                pass_layout: Arc::clone(&pass_layout),
+                subpass_index,
+                error: None,
+            });
+            let scoped = device.pop_error_scope().expect("scope should exist");
+            assert_eq!(
+                scoped.as_ref().map(|error| error.message.as_str()),
+                expected
+            );
+            assert_eq!(pipeline.diagnostic(), expected);
+            assert_eq!(pipeline.is_error(), expected.is_some());
+        }
     }
 
     #[test]

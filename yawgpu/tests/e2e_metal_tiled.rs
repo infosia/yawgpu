@@ -9,8 +9,11 @@
 //! the final attachment proves the input_attachment color-slot map + Metal
 //! programmable blending work end to end.
 //!
-//! Gated on `metal` + `tiled`; run with:
-//! `cargo test -p yawgpu --features metal,tiled --test e2e_metal_tiled -- --ignored`
+//! Gated on `metal` + `tiled`; run with Metal API validation on:
+//! `MTL_DEBUG_LAYER=1 cargo test -p yawgpu --features metal,tiled --test e2e_metal_tiled -- --ignored`
+//! Without it, `metal_tiled_depth_used_only_by_first_subpass` cannot fail: Metal
+//! API validation is what aborts when a subpass pipeline does not declare every
+//! attachment format the pass binds (Block 174).
 
 #![cfg(all(feature = "metal", feature = "tiled"))]
 
@@ -19,8 +22,8 @@ use std::os::raw::c_void;
 use yawgpu::{
     native, YaWGPUAttachmentLayout, YaWGPUInstanceBackendSelect, YaWGPUSubpassColorAttachment,
     YaWGPUSubpassDependency, YaWGPUSubpassDependencyType_ColorToInput,
-    YaWGPUSubpassInputAttachment, YaWGPUSubpassLayout, YaWGPUSubpassPassLayout,
-    YaWGPUSubpassPassLayoutDescriptor, YaWGPUSubpassRenderPassDescriptor,
+    YaWGPUSubpassDepthStencilAttachment, YaWGPUSubpassInputAttachment, YaWGPUSubpassLayout,
+    YaWGPUSubpassPassLayout, YaWGPUSubpassPassLayoutDescriptor, YaWGPUSubpassRenderPassDescriptor,
     YaWGPUSubpassRenderPipelineDescriptor, YAWGPU_INSTANCE_BACKEND_METAL,
     YAWGPU_STYPE_INSTANCE_BACKEND_SELECT,
 };
@@ -32,6 +35,7 @@ const BYTES_PER_PIXEL: usize = 4;
 const BYTES_PER_ROW: u32 = 256;
 const ROW_BYTES: usize = WIDTH as usize * BYTES_PER_PIXEL;
 const READBACK_SIZE: usize = BYTES_PER_ROW as usize * HEIGHT as usize;
+const DEPTH_FORMAT: native::WGPUTextureFormat = native::WGPUTextureFormat_Depth32Float;
 
 // Fullscreen triangle covering the 16x16 target (clip-space, no vertex buffer).
 const WRITE_SHADER: &str = r#"
@@ -138,6 +142,7 @@ fn metal_tiled_deferred_indexed_draw_reads_input_attachment() {
             queue,
             native::WGPUTextureUsage_RenderAttachment,
             true,
+            false,
         );
         let pixels = read_unpacked_texture_buffer(instance, readback);
         assert!(
@@ -202,6 +207,62 @@ fn metal_tiled_deferred_reads_transient_input_attachment() {
         assert!(
             approx_contains_pixel(&pixels, expected, 1),
             "expected {:?} (±1) from the transient input-attachment read; distinct = {:?}",
+            expected,
+            distinct_pixels(&pixels)
+        );
+
+        yawgpu::wgpuBufferRelease(readback);
+        yawgpu::wgpuQueueRelease(queue);
+        yawgpu::wgpuDeviceRelease(device);
+        yawgpu::wgpuAdapterRelease(adapter);
+        yawgpu::wgpuInstanceRelease(instance);
+    }
+}
+
+/// Block 174: the layout has a depth attachment that only subpass 0 uses. Subpass
+/// 0 draws at z = 0.5 with `depthCompare = Less` and depth writes; subpass 1's
+/// pipeline has no depth-stencil state and draws at z = 0.9. On Metal the pass
+/// binds the depth attachment for both subpasses, so the subpass-1 pipeline must
+/// declare its format (API validation, `MTL_DEBUG_LAYER=1`) and must not depth
+/// test, which would reject every subpass-1 fragment (0.9 is not less than 0.5).
+#[test]
+#[ignore = "requires a real Metal device"]
+fn metal_tiled_depth_used_only_by_first_subpass() {
+    if real_backend_skip_reason(RealBackend::Metal).is_some() {
+        eprintln!("skipping: no real Metal device");
+        return;
+    }
+
+    unsafe {
+        let instance = create_metal_instance();
+        let adapter = request_adapter(instance);
+        let device = request_device(instance, adapter);
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&errors);
+        yawgpu::testing_set_uncaptured_error_callback(
+            device,
+            Some(move |error| captured.lock().expect("lock").push(format!("{error:?}"))),
+        );
+        let queue = yawgpu::wgpuDeviceGetQueue(device);
+
+        let readback = run_deferred_with(
+            device,
+            queue,
+            native::WGPUTextureUsage_RenderAttachment,
+            false,
+            true,
+        );
+        let pixels = read_unpacked_texture_buffer(instance, readback);
+
+        assert!(
+            errors.lock().expect("lock").is_empty(),
+            "device errors: {:?}",
+            errors.lock().expect("lock")
+        );
+        let expected = [128u8, 64, 0, 255];
+        assert!(
+            approx_contains_pixel(&pixels, expected, 1),
+            "expected {:?} (±1): subpass 1 must draw past subpass 0's depth; distinct = {:?}",
             expected,
             distinct_pixels(&pixels)
         );
@@ -293,20 +354,76 @@ unsafe fn run_deferred(
     queue: native::WGPUQueue,
     gbuffer_usage: native::WGPUTextureUsage,
 ) -> native::WGPUBuffer {
-    run_deferred_with(device, queue, gbuffer_usage, false)
+    run_deferred_with(device, queue, gbuffer_usage, false, false)
 }
 
 /// `indexed`: subpass 1 draws through `setIndexBuffer` + `drawIndexed`
 /// (Block 115 F7) instead of a plain draw.
+/// `depth`: the layout gains a Depth32Float attachment used only by subpass 0,
+/// which draws at z = 0.5 with `Less` + depth writes; subpass 1 draws at z = 0.9
+/// with no depth-stencil state (Block 174).
 unsafe fn run_deferred_with(
     device: native::WGPUDevice,
     queue: native::WGPUQueue,
     gbuffer_usage: native::WGPUTextureUsage,
     indexed: bool,
+    depth: bool,
 ) -> native::WGPUBuffer {
-    let layout = create_two_subpass_input_layout(device);
-    let pipeline0 = create_subpass_pipeline(device, layout, 0, WRITE_SHADER, 0, None);
-    let pipeline1 = create_subpass_pipeline(device, layout, 1, LOAD_SHADER, 1, None);
+    let layout = create_two_subpass_input_layout(device, depth);
+    let (write_shader, load_shader) = if depth {
+        (
+            WRITE_SHADER.replace("vec4<f32>(p[i], 0.0, 1.0)", "vec4<f32>(p[i], 0.5, 1.0)"),
+            LOAD_SHADER.replace("vec4<f32>(p[i], 0.0, 1.0)", "vec4<f32>(p[i], 0.9, 1.0)"),
+        )
+    } else {
+        (WRITE_SHADER.to_owned(), LOAD_SHADER.to_owned())
+    };
+    let depth_state = native::WGPUDepthStencilState {
+        nextInChain: std::ptr::null_mut(),
+        format: DEPTH_FORMAT,
+        depthWriteEnabled: native::WGPUOptionalBool_True,
+        depthCompare: native::WGPUCompareFunction_Less,
+        stencilFront: stencil_face(),
+        stencilBack: stencil_face(),
+        stencilReadMask: 0xFFFF_FFFF,
+        stencilWriteMask: 0xFFFF_FFFF,
+        depthBias: 0,
+        depthBiasSlopeScale: 0.0,
+        depthBiasClamp: 0.0,
+    };
+    let pipeline0 = create_subpass_pipeline(
+        device,
+        layout,
+        0,
+        &write_shader,
+        0,
+        None,
+        if depth {
+            &depth_state
+        } else {
+            std::ptr::null()
+        },
+    );
+    let pipeline1 =
+        create_subpass_pipeline(device, layout, 1, &load_shader, 1, None, std::ptr::null());
+    let depth_tex = depth.then(|| {
+        create_texture_with_format(
+            device,
+            native::WGPUTextureUsage_RenderAttachment,
+            DEPTH_FORMAT,
+        )
+    });
+    let depth_view =
+        depth_tex.map(|texture| yawgpu::wgpuTextureCreateView(texture, std::ptr::null()));
+    let depth_attachment = depth_view.map(|view| YaWGPUSubpassDepthStencilAttachment {
+        view,
+        depthLoadOp: native::WGPULoadOp_Clear,
+        depthStoreOp: native::WGPUStoreOp_Discard,
+        depthClearValue: 1.0,
+        stencilLoadOp: native::WGPULoadOp_Undefined,
+        stencilStoreOp: native::WGPUStoreOp_Undefined,
+        stencilClearValue: 0,
+    });
 
     let gbuffer = create_texture(device, gbuffer_usage);
     let final_tex = create_texture(
@@ -330,7 +447,9 @@ unsafe fn run_deferred_with(
         extent: texture_extent(),
         colorAttachments: attachments.as_ptr(),
         colorAttachmentCount: attachments.len(),
-        depthStencilAttachment: std::ptr::null(),
+        depthStencilAttachment: depth_attachment
+            .as_ref()
+            .map_or(std::ptr::null(), std::ptr::from_ref),
     };
 
     let readback = create_buffer(
@@ -382,6 +501,12 @@ unsafe fn run_deferred_with(
     if let Some(buffer) = index_buffer {
         yawgpu::wgpuBufferRelease(buffer);
     }
+    if let Some(view) = depth_view {
+        yawgpu::wgpuTextureViewRelease(view);
+    }
+    if let Some(texture) = depth_tex {
+        yawgpu::wgpuTextureRelease(texture);
+    }
     yawgpu::wgpuTextureViewRelease(final_view);
     yawgpu::wgpuTextureViewRelease(gbuffer_view);
     yawgpu::wgpuTextureRelease(final_tex);
@@ -392,7 +517,15 @@ unsafe fn run_deferred_with(
     readback
 }
 
-unsafe fn create_two_subpass_input_layout(device: native::WGPUDevice) -> YaWGPUSubpassPassLayout {
+/// `depth`: adds a Depth32Float attachment that only subpass 0 uses.
+unsafe fn create_two_subpass_input_layout(
+    device: native::WGPUDevice,
+    depth: bool,
+) -> YaWGPUSubpassPassLayout {
+    let depth_layout = YaWGPUAttachmentLayout {
+        format: DEPTH_FORMAT,
+        sampleCount: 1,
+    };
     let colors = [
         YaWGPUAttachmentLayout {
             format: native::WGPUTextureFormat_RGBA8Unorm,
@@ -415,7 +548,7 @@ unsafe fn create_two_subpass_input_layout(device: native::WGPUDevice) -> YaWGPUS
         YaWGPUSubpassLayout {
             colorAttachmentIndices: subpass0_colors.as_ptr(),
             colorAttachmentIndexCount: subpass0_colors.len(),
-            usesDepthStencil: 0,
+            usesDepthStencil: u32::from(depth),
             inputAttachments: std::ptr::null(),
             inputAttachmentCount: 0,
         },
@@ -438,7 +571,11 @@ unsafe fn create_two_subpass_input_layout(device: native::WGPUDevice) -> YaWGPUS
         label: empty_string_view(),
         colorAttachments: colors.as_ptr(),
         colorAttachmentCount: colors.len(),
-        depthStencilAttachment: std::ptr::null(),
+        depthStencilAttachment: if depth {
+            &depth_layout
+        } else {
+            std::ptr::null()
+        },
         subpasses: subpasses.as_ptr(),
         subpassCount: subpasses.len(),
         dependencies: &dependency,
@@ -456,6 +593,7 @@ unsafe fn create_subpass_pipeline(
     shader_src: &str,
     write_slot: u32,
     read_slot: Option<u32>,
+    depth_stencil: *const native::WGPUDepthStencilState,
 ) -> native::WGPURenderPipeline {
     let shader = create_wgsl_module(device, shader_src);
     // Targets are indexed by GLOBAL color slot. The written slot is active; an
@@ -512,7 +650,7 @@ unsafe fn create_subpass_pipeline(
             buffers: std::ptr::null(),
         },
         primitive: primitive_state(),
-        depthStencil: std::ptr::null(),
+        depthStencil: depth_stencil,
         multisample: multisample_state(),
         fragment: &fragment,
     };
@@ -561,6 +699,15 @@ fn subpass_color_attachment(view: native::WGPUTextureView) -> YaWGPUSubpassColor
     }
 }
 
+fn stencil_face() -> native::WGPUStencilFaceState {
+    native::WGPUStencilFaceState {
+        compare: native::WGPUCompareFunction_Always,
+        failOp: native::WGPUStencilOperation_Keep,
+        depthFailOp: native::WGPUStencilOperation_Keep,
+        passOp: native::WGPUStencilOperation_Keep,
+    }
+}
+
 fn primitive_state() -> native::WGPUPrimitiveState {
     native::WGPUPrimitiveState {
         nextInChain: std::ptr::null_mut(),
@@ -585,13 +732,21 @@ unsafe fn create_texture(
     device: native::WGPUDevice,
     usage: native::WGPUTextureUsage,
 ) -> native::WGPUTexture {
+    create_texture_with_format(device, usage, native::WGPUTextureFormat_RGBA8Unorm)
+}
+
+unsafe fn create_texture_with_format(
+    device: native::WGPUDevice,
+    usage: native::WGPUTextureUsage,
+    format: native::WGPUTextureFormat,
+) -> native::WGPUTexture {
     let descriptor = native::WGPUTextureDescriptor {
         nextInChain: std::ptr::null_mut(),
         label: empty_string_view(),
         usage,
         dimension: native::WGPUTextureDimension_2D,
         size: texture_extent(),
-        format: native::WGPUTextureFormat_RGBA8Unorm,
+        format,
         mipLevelCount: 1,
         sampleCount: 1,
         viewFormatCount: 0,
