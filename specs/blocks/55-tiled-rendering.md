@@ -339,7 +339,7 @@ void yawgpuSubpassRenderPassEncoderSetScissorRect(YaWGPUSubpassRenderPassEncoder
 typedef struct YaWGPUSubpassRenderPipelineDescriptor {
     WGPUChainedStruct const*     nextInChain;
     WGPURenderPipelineDescriptor base;         /* standard descriptor, embedded */
-    YaWGPUSubpassPassLayout  passLayout;    /* SAME layout used at pass begin */
+    YaWGPUSubpassPassLayout  passLayout;    /* layout equal in content to the pass's */
     uint32_t                     subpassIndex;  /* which subpass this pipeline targets */
 } YaWGPUSubpassRenderPipelineDescriptor;
 
@@ -348,9 +348,11 @@ WGPURenderPipeline yawgpuDeviceCreateSubpassRenderPipeline(
     YaWGPUSubpassRenderPipelineDescriptor const* descriptor);
 ```
 
-Because both the pipeline and the pass reference the **same**
-`YaWGPUSubpassPassLayout`, compatibility information is described once and
-cannot drift between the two call sites.
+The pipeline and the pass each reference a `YaWGPUSubpassPassLayout`, so
+compatibility information is described once per call site. They are compatible
+when the two layouts have equal content (formats, sample counts, subpasses,
+input attachments, dependencies; the label does not count) and the subpass
+indices match; the layouts need not be the same object. See Block 173.
 
 ### Programmable tile dispatch — removed (was scaffold-only)
 
@@ -592,7 +594,7 @@ defined when a real backend implementation lands.
 
 - **T15** `yawgpuDeviceCreateSubpassRenderPipeline` builds a pipeline
   compatible with `(passLayout, subpassIndex)`; format/subpass mismatch ⇒ error;
-  using a pipeline whose layout differs from the pass's layout at draw ⇒ error. ☐ (UT noop + e2e)
+  using a pipeline whose layout content differs from the pass's layout, or whose subpass index differs from the active subpass, at draw ⇒ error (Block 173). ☐ (UT noop + e2e)
 - **T16** the dedicated draw encoder methods record into the active subpass and
   register resource tracking (pipeline/bind-group/buffers). ☐ (UT noop + e2e)
 
@@ -649,9 +651,9 @@ No new async surface. Submission/work-done reuse block 50's queue machinery.
 
 ## Open questions
 
-- `YaWGPUSubpassPassLayout` ↔ Vulkan `VkRenderPass` cache key derivation
-  (decide during B4; the layout owns the compat `VkRenderPass`, the pass owns
-  the `VkFramebuffer` keyed on the supplied views/transients).
+- Vulkan `VkRenderPass` caching: the pipeline and the pass each build their
+  `VkRenderPass` from the layout content (no per-layout-object state; Block 173);
+  a cache, if added, is keyed by `HalSubpassPassLayout` content.
 - Whether `MatchTarget` transient attachments are validated against the pass
   extent eagerly at `BeginSubpassRenderPass` or lazily at first use.
 - Framebuffer-cache eviction on transient-attachment / texture-view destruction

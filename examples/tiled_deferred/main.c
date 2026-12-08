@@ -18,6 +18,12 @@
 //
 // Backend via the YAWGPU_BACKEND env var (metal / vulkan). Requires libyawgpu
 // built with the `tiled` cargo feature (CMake: -DYAWGPU_TILED=ON).
+//
+// Pass-layout reuse (pipelines match a pass layout by content, not by object):
+//   * SECOND_LAYOUT=1: the pass begins with a second pass layout created from
+//     the same descriptor as the one the pipelines were created with.
+//   * RELEASE_FIRST=1 (with SECOND_LAYOUT=1): the pipelines' layout is released
+//     right after the pipelines are created.
 
 #include "framework.h"
 #include "stb_image_write.h"
@@ -28,6 +34,12 @@ enum {
     BYTES_PER_PIXEL = 4,
     ROW_ALIGN = 256, // CopyTextureToBuffer requires 256-byte-aligned rows.
 };
+
+// True when the environment variable `name` is set to "1".
+static bool env_flag(const char *name) {
+    const char *value = getenv(name);
+    return value && strcmp(value, "1") == 0;
+}
 
 static WGPUStringView sv(const char *s) { return yawgpu_string_view(s); }
 static WGPUStringView sv_empty(void) {
@@ -40,7 +52,8 @@ static WGPUStringView sv_empty(void) {
 typedef struct {
     WGPUTexture albedo, normal;
     WGPUTextureView albedo_view, normal_view;
-    YaWGPUSubpassPassLayout layout;
+    YaWGPUSubpassPassLayout layout;      // created the pipelines; NULL once released
+    YaWGPUSubpassPassLayout pass_layout; // begins the pass; may equal `layout`
     WGPURenderPipeline gbuffer_pipeline, lighting_pipeline;
     uint32_t width, height;
 } Deferred;
@@ -189,13 +202,31 @@ static Deferred deferred_create(WGPUDevice device, uint32_t w, uint32_t h,
                                         gbuffer_written, 2, WGPUTextureFormat_RGBA8Unorm);
     df.lighting_pipeline = make_pipeline(device, df.layout, 1, lighting_module,
                                          lighting_written, 1, final_format);
+
+    df.pass_layout = df.layout;
+    if (env_flag("SECOND_LAYOUT")) {
+        df.pass_layout = yawgpuDeviceCreateSubpassPassLayout(device, &layout_desc);
+        if (!df.pass_layout) {
+            fprintf(stderr, "failed to create the second subpass pass layout\n");
+            exit(1);
+        }
+        if (env_flag("RELEASE_FIRST")) {
+            yawgpuSubpassPassLayoutRelease(df.layout);
+            df.layout = NULL;
+        }
+    }
     return df;
 }
 
 static void deferred_destroy(Deferred *df) {
     wgpuRenderPipelineRelease(df->lighting_pipeline);
     wgpuRenderPipelineRelease(df->gbuffer_pipeline);
-    yawgpuSubpassPassLayoutRelease(df->layout);
+    if (df->pass_layout != df->layout) {
+        yawgpuSubpassPassLayoutRelease(df->pass_layout);
+    }
+    if (df->layout) {
+        yawgpuSubpassPassLayoutRelease(df->layout);
+    }
     wgpuTextureViewRelease(df->normal_view);
     wgpuTextureViewRelease(df->albedo_view);
     wgpuTextureRelease(df->normal);
@@ -224,7 +255,7 @@ static void record_deferred(WGPUCommandEncoder encoder, const Deferred *df,
     };
     YaWGPUSubpassRenderPassDescriptor pass_desc = {
         .label = sv_empty(),
-        .passLayout = df->layout,
+        .passLayout = df->pass_layout,
         .extent = {.width = df->width, .height = df->height, .depthOrArrayLayers = 1},
         .colorAttachments = attachments,
         .colorAttachmentCount = 3,

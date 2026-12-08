@@ -171,6 +171,25 @@ impl SubpassPassLayout {
     pub fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+
+    /// Returns whether the layouts share a backing object or are both valid and
+    /// have equal attachments, subpasses, and dependencies in descriptor order.
+    #[must_use]
+    pub fn is_compatible_with(&self, other: &Self) -> bool {
+        if self.same(other) {
+            return true;
+        }
+        if self.is_error() || other.is_error() {
+            return false;
+        }
+
+        let left = self.descriptor();
+        let right = other.descriptor();
+        left.color_attachments == right.color_attachments
+            && left.depth_stencil_attachment == right.depth_stencil_attachment
+            && left.subpasses == right.subpasses
+            && left.dependencies == right.dependencies
+    }
 }
 
 /// Converts a subpass pass layout descriptor to the HAL representation.
@@ -904,7 +923,8 @@ pub(crate) fn validate_subpass_pipeline_compatible(
     let Some(compatibility) = pipeline.subpass_compatibility() else {
         return Err("subpass render pass requires a subpass render pipeline".to_owned());
     };
-    if !compatibility.pass_layout.same(pass_layout) || compatibility.subpass_index != subpass_index
+    if compatibility.subpass_index != subpass_index
+        || !compatibility.pass_layout.is_compatible_with(pass_layout)
     {
         return Err("subpass render pipeline is not compatible with the active subpass".to_owned());
     }
@@ -1393,6 +1413,14 @@ mod tests {
         }
     }
 
+    fn two_subpass_layout_with_depth_and_spare_color() -> SubpassPassLayoutDescriptor {
+        let mut descriptor = valid_two_subpass_deferred_layout();
+        descriptor.color_attachments.push(attachment_layout());
+        descriptor.depth_stencil_attachment = Some(depth_attachment_layout());
+        descriptor.subpasses[0].uses_depth_stencil = true;
+        descriptor
+    }
+
     fn render_attachment_view(device: &Device) -> Arc<TextureView> {
         attachment_view(device, rgba8_unorm(), TextureUsage::RENDER_ATTACHMENT, None)
     }
@@ -1423,10 +1451,10 @@ mod tests {
         Arc::new(view)
     }
 
-    fn persistent_color(device: &Device) -> SubpassColorAttachmentBinding {
+    fn persistent_color(device: &Device, format: TextureFormat) -> SubpassColorAttachmentBinding {
         SubpassColorAttachmentBinding {
             resource: SubpassAttachmentResource::Persistent {
-                view: render_attachment_view(device),
+                view: attachment_view(device, format, TextureUsage::RENDER_ATTACHMENT, None),
                 resolve_target: None,
             },
             load_op: LoadOp::Clear,
@@ -1451,7 +1479,10 @@ mod tests {
                 height: 4,
                 depth_or_array_layers: 1,
             },
-            color_attachments: vec![persistent_color(device), persistent_color(device)],
+            color_attachments: vec![
+                persistent_color(device, rgba8_unorm()),
+                persistent_color(device, rgba8_unorm()),
+            ],
             depth_stencil_attachment: None,
             error: None,
         }
@@ -1866,6 +1897,119 @@ mod tests {
             error.message,
             "subpass pass layout requires at least one subpass"
         );
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_compatible_with_same_object() {
+        let device = noop_device();
+        let layout = device.create_subpass_pass_layout(valid_two_subpass_deferred_layout());
+        assert!(layout.is_compatible_with(&layout.clone()));
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_compatible_with_equal_content() {
+        let device = noop_device();
+        let descriptor = valid_two_subpass_deferred_layout();
+        let first = device.create_subpass_pass_layout(descriptor.clone());
+        let second = device.create_subpass_pass_layout(descriptor);
+        assert!(!first.same(&second));
+        assert!(first.is_compatible_with(&second));
+    }
+
+    fn assert_subpass_pass_layout_mismatch(change: impl FnOnce(&mut SubpassPassLayoutDescriptor)) {
+        let device = noop_device();
+        let mut descriptor = two_subpass_layout_with_depth_and_spare_color();
+        let original = device.create_subpass_pass_layout(descriptor.clone());
+        change(&mut descriptor);
+        let changed = device.create_subpass_pass_layout(descriptor);
+        assert!(!original.is_error());
+        assert!(!changed.is_error());
+        assert!(!original.is_compatible_with(&changed));
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_color_format() {
+        assert_subpass_pass_layout_mismatch(|descriptor| {
+            descriptor.color_attachments[0].format =
+                TextureFormat::from_raw(TextureFormat::RGBA8_UNORM_SRGB);
+        });
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_color_sample_count() {
+        assert_subpass_pass_layout_mismatch(|descriptor| {
+            descriptor.color_attachments[1].sample_count = 4;
+        });
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_depth_format() {
+        assert_subpass_pass_layout_mismatch(|descriptor| {
+            descriptor.depth_stencil_attachment.as_mut().unwrap().format =
+                TextureFormat::from_raw(TextureFormat::DEPTH32_FLOAT);
+        });
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_depth_presence() {
+        let device = noop_device();
+        let mut descriptor = valid_two_subpass_deferred_layout();
+        let without_depth = device.create_subpass_pass_layout(descriptor.clone());
+        descriptor.depth_stencil_attachment = Some(depth_attachment_layout());
+        let with_depth = device.create_subpass_pass_layout(descriptor);
+        assert!(!without_depth.is_error());
+        assert!(!with_depth.is_error());
+        assert!(!without_depth.is_compatible_with(&with_depth));
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_color_attachment_index() {
+        assert_subpass_pass_layout_mismatch(|descriptor| {
+            descriptor.subpasses[1].color_attachment_indices[0] = 2;
+        });
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_depth_usage() {
+        assert_subpass_pass_layout_mismatch(|descriptor| {
+            descriptor.subpasses[1].uses_depth_stencil = true;
+        });
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_input_attachment() {
+        assert_subpass_pass_layout_mismatch(|descriptor| {
+            descriptor.subpasses[1].input_attachments[0].binding = 1;
+        });
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_dependency() {
+        assert_subpass_pass_layout_mismatch(|descriptor| {
+            descriptor.dependencies[0].by_region = false;
+        });
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_different_subpass_count() {
+        assert_subpass_pass_layout_mismatch(|descriptor| {
+            descriptor.subpasses.push(SubpassLayoutDesc {
+                color_attachment_indices: vec![2],
+                uses_depth_stencil: false,
+                input_attachments: Vec::new(),
+            });
+        });
+    }
+
+    #[test]
+    fn subpass_pass_layout_is_incompatible_with_distinct_error_layout() {
+        let device = noop_device();
+        let descriptor = valid_two_subpass_deferred_layout();
+        let valid = device.create_subpass_pass_layout(descriptor.clone());
+        let error = SubpassPassLayout::new(descriptor, true);
+        assert!(!valid.is_compatible_with(&error));
+        assert!(!error.is_compatible_with(&valid));
+        assert!(error.is_compatible_with(&error));
     }
 
     #[test]
@@ -2565,23 +2709,143 @@ mod tests {
         );
     }
 
+    const SUBPASS_PIPELINE_COMPATIBILITY_ERROR: &str =
+        "subpass render pipeline is not compatible with the active subpass";
+
+    fn assert_two_subpass_pass_finish(
+        device: &Device,
+        descriptor: SubpassRenderPassDescriptor,
+        [pipeline0, pipeline1]: [Arc<RenderPipeline>; 2],
+        expected_error: Option<&str>,
+    ) {
+        assert!(!pipeline0.is_error());
+        assert!(!pipeline1.is_error());
+        let encoder = device.create_command_encoder();
+        let (pass, begin_error) = encoder.begin_subpass_render_pass(device, descriptor);
+        assert_eq!(begin_error, None);
+        assert!(!pass.is_error());
+        assert_eq!(pass.set_pipeline(pipeline0), None);
+        assert_eq!(pass.draw(3, 1, 0, 0, device.limits()), None);
+        assert_eq!(pass.next_subpass(), None);
+        assert_eq!(pass.set_pipeline(pipeline1), None);
+        assert_eq!(pass.draw(3, 1, 0, 0, device.limits()), None);
+        assert_eq!(pass.end(), None);
+        let (command_buffer, finish_error) = encoder.finish();
+        assert_eq!(finish_error.as_deref(), expected_error);
+        assert_eq!(command_buffer.is_error(), expected_error.is_some());
+    }
+
+    #[test]
+    fn subpass_render_pass_accepts_pipelines_from_content_equal_layout() {
+        let device = noop_device();
+        let descriptor = valid_two_subpass_deferred_layout();
+        let pipeline_layout = Arc::new(device.create_subpass_pass_layout(descriptor.clone()));
+        let pass_layout = Arc::new(device.create_subpass_pass_layout(descriptor));
+        let pipelines =
+            [0, 1].map(|index| subpass_pipeline(&device, pipeline_layout.clone(), index));
+        assert_two_subpass_pass_finish(
+            &device,
+            subpass_descriptor(pass_layout, &device),
+            pipelines,
+            None,
+        );
+    }
+
+    #[test]
+    fn subpass_render_pass_accepts_pipelines_after_creating_layout_is_dropped() {
+        let device = noop_device();
+        let descriptor = valid_two_subpass_deferred_layout();
+        let pipeline_layout = Arc::new(device.create_subpass_pass_layout(descriptor.clone()));
+        let pipelines =
+            [0, 1].map(|index| subpass_pipeline(&device, pipeline_layout.clone(), index));
+        drop(pipeline_layout);
+
+        let pass_layout = Arc::new(device.create_subpass_pass_layout(descriptor));
+        assert_two_subpass_pass_finish(
+            &device,
+            subpass_descriptor(pass_layout, &device),
+            pipelines,
+            None,
+        );
+    }
+
     #[test]
     fn subpass_render_pass_rejects_incompatible_subpass_pipeline() {
         let device = noop_device();
-        let layout =
-            Arc::new(device.create_subpass_pass_layout(valid_two_subpass_deferred_layout()));
-        let wrong_pipeline = subpass_pipeline(&device, Arc::clone(&layout), 1);
-        let encoder = device.create_command_encoder();
-        let (pass, begin_error) =
-            encoder.begin_subpass_render_pass(&device, subpass_descriptor(layout, &device));
-        assert_eq!(begin_error, None);
-        assert_eq!(pass.set_pipeline(wrong_pipeline), None);
-        assert_eq!(pass.end(), None);
-        let (command_buffer, finish_error) = encoder.finish();
-        assert!(command_buffer.is_error());
-        assert_eq!(
-            finish_error,
-            Some("subpass render pipeline is not compatible with the active subpass".to_owned())
+        let base = two_subpass_layout_with_depth_and_spare_color();
+        let pipeline_layout = Arc::new(device.create_subpass_pass_layout(base.clone()));
+        let pipelines =
+            [0, 1].map(|index| subpass_pipeline(&device, pipeline_layout.clone(), index));
+
+        let mut color_format = base.clone();
+        color_format.color_attachments[2].format =
+            TextureFormat::from_raw(TextureFormat::RGBA8_UNORM_SRGB);
+        let mut depth_format = base.clone();
+        depth_format
+            .depth_stencil_attachment
+            .as_mut()
+            .unwrap()
+            .format = TextureFormat::from_raw(TextureFormat::DEPTH32_FLOAT);
+        let mut color_attachment_index = base.clone();
+        color_attachment_index.subpasses[1].color_attachment_indices[0] = 2;
+        let mut input_attachment = base.clone();
+        input_attachment.subpasses[1].input_attachments[0].binding = 1;
+        let mut dependency = base;
+        dependency.dependencies[0].by_region = false;
+
+        for layout in [
+            color_format,
+            depth_format,
+            color_attachment_index,
+            input_attachment,
+            dependency,
+        ] {
+            let spare_color_format = layout.color_attachments[2].format;
+            let depth_format = layout.depth_stencil_attachment.unwrap().format;
+            let layout = Arc::new(device.create_subpass_pass_layout(layout));
+            let mut descriptor = subpass_descriptor(layout, &device);
+            descriptor
+                .color_attachments
+                .push(persistent_color(&device, spare_color_format));
+            descriptor.depth_stencil_attachment = Some(SubpassDepthStencilAttachmentBinding {
+                resource: SubpassAttachmentResource::Persistent {
+                    view: attachment_view(
+                        &device,
+                        depth_format,
+                        TextureUsage::RENDER_ATTACHMENT,
+                        None,
+                    ),
+                    resolve_target: None,
+                },
+                depth_load_op: LoadOp::Clear,
+                depth_store_op: StoreOp::Store,
+                depth_clear_value: 1.0,
+                stencil_load_op: LoadOp::Undefined,
+                stencil_store_op: StoreOp::Undefined,
+                stencil_clear_value: 0,
+            });
+            assert_two_subpass_pass_finish(
+                &device,
+                descriptor,
+                pipelines.clone(),
+                Some(SUBPASS_PIPELINE_COMPATIBILITY_ERROR),
+            );
+        }
+    }
+
+    #[test]
+    fn subpass_render_pass_rejects_subpass_zero_pipeline_in_subpass_one() {
+        let device = noop_device();
+        let descriptor = valid_two_subpass_deferred_layout();
+        let pipeline_layout = Arc::new(device.create_subpass_pass_layout(descriptor.clone()));
+        let pass_layout = Arc::new(device.create_subpass_pass_layout(descriptor));
+        let first_pipeline = subpass_pipeline(&device, pass_layout.clone(), 0);
+        let wrong_pipeline = subpass_pipeline(&device, pipeline_layout, 0);
+        assert_two_subpass_pass_finish(
+            &device,
+            subpass_descriptor(pass_layout, &device),
+            [first_pipeline, wrong_pipeline],
+            Some(SUBPASS_PIPELINE_COMPATIBILITY_ERROR),
         );
     }
 
@@ -2601,7 +2865,7 @@ mod tests {
                 ..subpass_descriptor(Arc::clone(&layout), &device)
             },
             SubpassRenderPassDescriptor {
-                color_attachments: vec![persistent_color(&device)],
+                color_attachments: vec![persistent_color(&device, rgba8_unorm())],
                 ..subpass_descriptor(Arc::clone(&layout), &device)
             },
             SubpassRenderPassDescriptor {
