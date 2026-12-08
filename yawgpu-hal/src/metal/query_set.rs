@@ -41,12 +41,14 @@ impl MetalQuerySet {
             .checked_mul(8)
             .ok_or_else(|| buffer_error("query-set buffer size overflows"))?
             .max(8);
+        let resource = "occlusion visibility buffer";
+        let alloc_size = checked_buffer_length(&device.device, size, resource)?;
         let buffer = device
             .device
-            .newBufferWithLength_options(to_ns(size)?, MTLResourceOptions::StorageModePrivate)
+            .newBufferWithLength_options(alloc_size, MTLResourceOptions::StorageModePrivate)
             .ok_or(HalError::OutOfMemory {
                 backend: BACKEND,
-                resource: "occlusion visibility buffer",
+                resource,
             })?;
         let buffer = MetalBuffer {
             inner: Some(buffer),

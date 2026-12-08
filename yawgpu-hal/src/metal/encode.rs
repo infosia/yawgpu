@@ -265,13 +265,14 @@ fn encode_texture_clear_blit(
         if byte_count == 0 {
             continue;
         }
-        let byte_count_ns = to_ns(byte_count)?;
+        let resource = "texture clear staging buffer";
+        let byte_count_ns = checked_buffer_length(&texture.device, byte_count, resource)?;
         let zero_buffer = texture
             .device
             .newBufferWithLength_options(byte_count_ns, MTLResourceOptions::StorageModeShared)
             .ok_or(HalError::OutOfMemory {
                 backend: BACKEND,
-                resource: "texture clear staging buffer",
+                resource,
             })?;
         unsafe {
             std::ptr::write_bytes(
@@ -500,12 +501,14 @@ pub(super) fn encode_texture_to_texture(
     if let Some((buffer_layout, size)) =
         texture_copy_staging_layout(source.format, source_extent, destination_extent)?
     {
+        let resource = "texture copy staging buffer";
+        let alloc_size = checked_buffer_length(&source.device, size, resource)?;
         let buffer = source
             .device
-            .newBufferWithLength_options(to_ns(size)?, MTLResourceOptions::StorageModePrivate)
+            .newBufferWithLength_options(alloc_size, MTLResourceOptions::StorageModePrivate)
             .ok_or(HalError::OutOfMemory {
                 backend: BACKEND,
-                resource: "texture copy staging buffer",
+                resource,
             })?;
         // The command buffer retains resources referenced by its blit encoder.
         let buffer = HalBuffer::Metal(MetalBuffer {
@@ -1525,12 +1528,14 @@ pub(super) fn encode_render_pass_command_stream(
                 // Metal can overwrite every slot up to the highest offset used in a pass.
                 // The queue creates this command buffer with commandBuffer (retained
                 // references), so it keeps the scratch alive until GPU completion.
-                let scratch = command_buffer
-                    .device()
-                    .newBufferWithLength_options(size, MTLResourceOptions::StorageModePrivate)
+                let device = command_buffer.device();
+                let resource = "occlusion scratch visibility buffer";
+                let alloc_size = checked_buffer_length(&device, size as u64, resource)?;
+                let scratch = device
+                    .newBufferWithLength_options(alloc_size, MTLResourceOptions::StorageModePrivate)
                     .ok_or(HalError::OutOfMemory {
                         backend: BACKEND,
-                        resource: "occlusion scratch visibility buffer",
+                        resource,
                     })?;
                 descriptor.setVisibilityResultBuffer(Some(&scratch));
                 Some((scratch, destination))

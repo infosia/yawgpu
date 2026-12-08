@@ -48,6 +48,30 @@ const BACKEND: &str = "metal";
 const MAX_VERTEX_BUFFERS: u32 = 8;
 const RESERVED_BUFFER_LENGTH_SLOT: u32 = 1;
 
+/// Checks the allocation size before Metal's API validation can abort.
+fn checked_buffer_length(
+    device: &ProtocolObject<dyn MTLDevice>,
+    size: u64,
+    resource: &'static str,
+) -> Result<usize, HalError> {
+    checked_buffer_length_for_limit(size, device.maxBufferLength() as u64, resource)
+}
+
+fn checked_buffer_length_for_limit(
+    size: u64,
+    max: u64,
+    resource: &'static str,
+) -> Result<usize, HalError> {
+    let error = HalError::OutOfMemory {
+        backend: BACKEND,
+        resource,
+    };
+    if size > max {
+        return Err(error);
+    }
+    usize::try_from(size).map_err(|_| error)
+}
+
 /// First macOS or iOS version supporting the MSL relaxed math pragma.
 #[cfg(any(test, target_os = "macos", target_os = "ios"))]
 const fn relaxed_math_min_os_version(is_macos: bool) -> (isize, isize, isize) {
@@ -844,6 +868,29 @@ pub use texture::{MetalSampler, MetalTexture};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_buffer_length_enforces_the_device_limit() {
+        let max = 1024;
+        let resource = "test buffer";
+        assert_eq!(
+            checked_buffer_length_for_limit(0, max, resource).unwrap(),
+            0
+        );
+        assert_eq!(
+            checked_buffer_length_for_limit(max, max, resource).unwrap(),
+            1024
+        );
+        for size in [max + 1, u64::MAX] {
+            assert!(matches!(
+                checked_buffer_length_for_limit(size, max, resource),
+                Err(HalError::OutOfMemory {
+                    backend: BACKEND,
+                    resource: "test buffer",
+                })
+            ));
+        }
+    }
 
     #[test]
     fn subgroup_vendor_zero_has_variable_range_without_size_control() {

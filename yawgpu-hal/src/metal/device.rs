@@ -60,14 +60,15 @@ impl MetalDevice {
         // a valid MTLBuffer; the *logical* size field keeps the requested
         // value so all map/read/write bounds validate against 0 (mirrors the
         // wgpu Metal backend).
-        let alloc_size = usize::try_from(size).unwrap_or(usize::MAX).max(1);
+        let resource = "buffer";
+        let alloc_size = checked_buffer_length(&self.device, size.max(1), resource)?;
         let buffer = self
             .device
             .newBufferWithLength_options(alloc_size, MTLResourceOptions::StorageModeShared);
         let Some(buffer) = buffer else {
             return Err(HalError::OutOfMemory {
                 backend: BACKEND,
-                resource: "buffer",
+                resource,
             });
         };
         let mapped_ptr = Some(buffer.contents().cast::<u8>());
