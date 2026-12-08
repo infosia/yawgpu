@@ -1,25 +1,30 @@
 # copy_tint_shim.cmake — run at build time (cmake -P) after the cargo build.
 #
-# libyawgpu links the Tint shim as `@rpath/libtint_shim.<ext>`, but cargo emits
-# the shim into a hashed build-script output directory
-# (`<target>/<profile>/build/yawgpu-tint-*/out/build/`), not next to
-# libyawgpu itself. The examples' rpath already includes the cargo target dir
-# (where libyawgpu lives), so copying the shim there makes every example load it
-# without a manual DYLD_LIBRARY_PATH / LD_LIBRARY_PATH. (Windows is handled by
-# yawgpu-tint's build.rs, which copies tint_shim.dll next to the artifacts.)
+# libyawgpu links the Tint shim as `@rpath/libtint_shim.<ext>`. yawgpu-tint's
+# build.rs builds the shim in a shared native tree
+# (`<target>/<profile>/build/yawgpu-tint-native-<key>/build/`) and copies it next
+# to libyawgpu; this script repeats that copy so the shim beside libyawgpu comes
+# from the shared native tree even when cargo skipped the build script. When a
+# target dir holds several native trees (one per native build key), the newest
+# is taken. The examples' rpath includes the cargo target dir (where libyawgpu
+# lives), so every example loads it without DYLD_LIBRARY_PATH / LD_LIBRARY_PATH.
 #
 # Inputs (passed via -D): TARGET_DIR (cargo target/profile dir, also the dest),
 # SHIM_NAME (libtint_shim.dylib | libtint_shim.so).
 
-file(GLOB _shims
-    "${TARGET_DIR}/build/yawgpu-tint-*/out/build/${SHIM_NAME}"
-    "${TARGET_DIR}/build/yawgpu-tint-*/out/${SHIM_NAME}")
-
-# When the feature set changes, cargo creates a second build-script output dir
-# (a new `yawgpu-tint-<hash>`), so the glob can return several shims. Pick the
-# NEWEST by timestamp — taking the first glob result risks copying a stale shim
-# whose ABI no longer matches the freshly-built libyawgpu (an arg-shift crash in
+# Shared native trees are searched first. The per-build-script `out/` locations
+# are only a fallback: a target dir can keep shims there from before the shared
+# tree existed, and their ABI no longer matches libyawgpu (an argument shift in
 # yawgpu_tint_program_create).
+file(GLOB _shims "${TARGET_DIR}/build/yawgpu-tint-native-*/build/${SHIM_NAME}")
+if(NOT _shims)
+    file(GLOB _shims
+        "${TARGET_DIR}/build/yawgpu-tint-*/out/build/${SHIM_NAME}"
+        "${TARGET_DIR}/build/yawgpu-tint-*/out/${SHIM_NAME}")
+endif()
+
+# Several native trees (one per native build key) or several build-script
+# output dirs can exist, so pick the NEWEST by timestamp.
 if(_shims)
     set(_shim "")
     set(_newest "")
