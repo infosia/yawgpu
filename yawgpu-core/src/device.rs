@@ -931,6 +931,11 @@ impl Device {
                     parts.1.as_deref(),
                 )?;
                 validate_subpass_pipeline_depth_stencil(&descriptor.base, pass_layout, subpass)?;
+                validate_subpass_pipeline_layout_sample_count(
+                    descriptor.base.multisample.count,
+                    pass_layout,
+                    crate::subpass::tiled_capabilities_for_device(self),
+                )?;
                 Ok(parts)
             });
             let error = result.as_ref().err().cloned();

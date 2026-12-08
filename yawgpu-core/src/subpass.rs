@@ -8,7 +8,7 @@ use yawgpu_hal::{
     HalSubpassInputAttachment, HalSubpassLayout, HalSubpassPassLayout, HalSubpassRenderPass,
 };
 
-use crate::adapter::{tiled_features_supported, TiledCapabilities};
+use crate::adapter::{tiled_capabilities_for_backend, tiled_features_supported, TiledCapabilities};
 #[cfg(feature = "tiled")]
 use crate::bind_group::*;
 #[cfg(feature = "tiled")]
@@ -107,6 +107,17 @@ pub struct SubpassPassLayoutDescriptor {
     pub dependencies: Vec<SubpassDependency>,
     /// Descriptor error from FFI conversion.
     pub error: Option<String>,
+}
+
+impl SubpassPassLayoutDescriptor {
+    /// Returns the sample counts of the defined color slots and the depth-stencil attachment.
+    pub(crate) fn attachment_sample_counts(&self) -> impl Iterator<Item = u32> + '_ {
+        self.color_attachments
+            .iter()
+            .filter(|attachment| !attachment.format.is_undefined())
+            .chain(self.depth_stencil_attachment.iter())
+            .map(|attachment| attachment.sample_count)
+    }
 }
 
 /// Maps each input attachment of `subpass_index` to its Metal `[[color(N)]]`
@@ -943,22 +954,12 @@ pub(crate) fn validate_subpass_pass_layout_descriptor(
     validate_subpass_pass_layout_descriptor_with_caps(descriptor, caps)
 }
 
-fn tiled_capabilities_for_device(device: &Device) -> TiledCapabilities {
-    if !tiled_features_supported(device.hal().backend()) {
-        return TiledCapabilities {
-            max_subpasses: 0,
-            max_subpass_color_attachments: 0,
-            max_input_attachments: 0,
-            estimated_tile_memory_bytes: 0,
-        };
-    }
-    let limits = device.limits();
-    TiledCapabilities {
-        max_subpasses: 4,
-        max_subpass_color_attachments: limits.max_color_attachments,
-        max_input_attachments: limits.max_color_attachments,
-        estimated_tile_memory_bytes: 256 * 1024,
-    }
+/// Returns the tiled capabilities used for validation on this device.
+pub(crate) fn tiled_capabilities_for_device(device: &Device) -> TiledCapabilities {
+    tiled_capabilities_for_backend(
+        device.hal().backend(),
+        device.limits().max_color_attachments,
+    )
 }
 
 fn validate_subpass_pass_layout_descriptor_with_caps(
@@ -975,6 +976,17 @@ fn validate_subpass_pass_layout_descriptor_with_caps(
     // so validation and lifecycle tests remain GPU-independent.
     if enforce_caps && descriptor.subpasses.len() > caps.max_subpasses as usize {
         return Some("subpass count exceeds tiled capabilities".to_owned());
+    }
+    if caps.uniform_sample_count {
+        let mut sample_counts = descriptor.attachment_sample_counts();
+        if let Some(first) = sample_counts.next() {
+            if sample_counts.any(|count| count != first) {
+                return Some(
+                    "subpass pass layout attachments must share one sample count on this backend"
+                        .to_owned(),
+                );
+            }
+        }
     }
     for (subpass_index, subpass) in descriptor.subpasses.iter().enumerate() {
         if enforce_caps
@@ -1370,6 +1382,7 @@ mod tests {
             max_subpass_color_attachments: 4,
             max_input_attachments: 4,
             estimated_tile_memory_bytes: 256 * 1024,
+            uniform_sample_count: false,
         }
     }
 
@@ -1379,6 +1392,7 @@ mod tests {
             max_subpass_color_attachments: 0,
             max_input_attachments: 0,
             estimated_tile_memory_bytes: 0,
+            uniform_sample_count: false,
         }
     }
 
@@ -1744,6 +1758,69 @@ mod tests {
     }
 
     #[test]
+    fn subpass_pass_layout_checks_all_defined_color_slots_with_uniform_sample_count_cap() {
+        let mut descriptor = valid_two_subpass_deferred_layout();
+        for attachment in &mut descriptor.color_attachments {
+            attachment.sample_count = 4;
+        }
+        descriptor.color_attachments.push(attachment_layout());
+        descriptor.subpasses[0].color_attachment_indices = vec![0, 1];
+        descriptor.subpasses[1].color_attachment_indices = vec![2];
+
+        let uniform_caps = TiledCapabilities {
+            uniform_sample_count: true,
+            ..caps()
+        };
+        let expected_error =
+            "subpass pass layout attachments must share one sample count on this backend";
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor_with_caps(&descriptor, uniform_caps).as_deref(),
+            Some(expected_error),
+        );
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor_with_caps(&descriptor, caps()),
+            None,
+        );
+
+        descriptor.subpasses[1].color_attachment_indices.clear();
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor_with_caps(&descriptor, uniform_caps).as_deref(),
+            Some(expected_error),
+        );
+        descriptor.color_attachments[2].format = TextureFormat::from_raw(TextureFormat::UNDEFINED);
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor_with_caps(&descriptor, uniform_caps),
+            None,
+        );
+    }
+
+    #[test]
+    fn subpass_pass_layout_checks_depth_stencil_with_uniform_sample_count_cap() {
+        let mut descriptor = valid_two_subpass_deferred_layout();
+        for attachment in &mut descriptor.color_attachments {
+            attachment.sample_count = 4;
+        }
+        descriptor.depth_stencil_attachment = Some(AttachmentLayout {
+            sample_count: 4,
+            ..depth_attachment_layout()
+        });
+        let uniform_caps = TiledCapabilities {
+            uniform_sample_count: true,
+            ..caps()
+        };
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor_with_caps(&descriptor, uniform_caps),
+            None,
+        );
+
+        descriptor.depth_stencil_attachment = Some(depth_attachment_layout());
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor_with_caps(&descriptor, uniform_caps).as_deref(),
+            Some("subpass pass layout attachments must share one sample count on this backend"),
+        );
+    }
+
+    #[test]
     fn subpass_pass_layout_rejects_color_attachment_index_out_of_range() {
         let mut descriptor = valid_two_subpass_deferred_layout();
         descriptor.subpasses[0].color_attachment_indices = vec![2];
@@ -2029,6 +2106,7 @@ mod tests {
                     max_subpass_color_attachments: 4,
                     max_input_attachments: 4,
                     estimated_tile_memory_bytes: 0,
+                    uniform_sample_count: false,
                 },
             ),
             Some("subpass count exceeds tiled capabilities".to_owned())

@@ -275,6 +275,86 @@ fn metal_tiled_depth_used_only_by_first_subpass() {
     }
 }
 
+/// Block 175: Metal binds every subpass's attachments in one render pass, which
+/// needs one sample count. A layout with a 4x subpass followed by a 1x subpass is
+/// rejected with a device error instead of reaching Metal.
+#[test]
+#[ignore = "requires a real Metal device"]
+fn metal_tiled_rejects_mixed_sample_count_layout() {
+    if real_backend_skip_reason(RealBackend::Metal).is_some() {
+        eprintln!("skipping: no real Metal device");
+        return;
+    }
+
+    unsafe {
+        let instance = create_metal_instance();
+        let adapter = request_adapter(instance);
+        let device = request_device(instance, adapter);
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = std::sync::Arc::clone(&errors);
+        yawgpu::testing_set_uncaptured_error_callback(
+            device,
+            Some(move |error| captured.lock().expect("lock").push(format!("{error:?}"))),
+        );
+
+        let colors = [
+            YaWGPUAttachmentLayout {
+                format: native::WGPUTextureFormat_RGBA8Unorm,
+                sampleCount: 4,
+            },
+            YaWGPUAttachmentLayout {
+                format: native::WGPUTextureFormat_RGBA8Unorm,
+                sampleCount: 1,
+            },
+        ];
+        let subpass0_colors = [0u32];
+        let subpass1_colors = [1u32];
+        let subpasses = [
+            YaWGPUSubpassLayout {
+                colorAttachmentIndices: subpass0_colors.as_ptr(),
+                colorAttachmentIndexCount: subpass0_colors.len(),
+                usesDepthStencil: 0,
+                inputAttachments: std::ptr::null(),
+                inputAttachmentCount: 0,
+            },
+            YaWGPUSubpassLayout {
+                colorAttachmentIndices: subpass1_colors.as_ptr(),
+                colorAttachmentIndexCount: subpass1_colors.len(),
+                usesDepthStencil: 0,
+                inputAttachments: std::ptr::null(),
+                inputAttachmentCount: 0,
+            },
+        ];
+        let descriptor = YaWGPUSubpassPassLayoutDescriptor {
+            nextInChain: std::ptr::null(),
+            label: empty_string_view(),
+            colorAttachments: colors.as_ptr(),
+            colorAttachmentCount: colors.len(),
+            depthStencilAttachment: std::ptr::null(),
+            subpasses: subpasses.as_ptr(),
+            subpassCount: subpasses.len(),
+            dependencies: std::ptr::null(),
+            dependencyCount: 0,
+        };
+        let layout = yawgpu::yawgpuDeviceCreateSubpassPassLayout(device, &descriptor);
+
+        let errors = errors.lock().expect("lock").clone();
+        assert!(
+            errors.iter().any(|error| error.contains(
+                "subpass pass layout attachments must share one sample count on this backend"
+            )),
+            "expected the Block 175 layout error; got {errors:?}"
+        );
+
+        if !layout.is_null() {
+            yawgpu::yawgpuSubpassPassLayoutRelease(layout);
+        }
+        yawgpu::wgpuDeviceRelease(device);
+        yawgpu::wgpuAdapterRelease(adapter);
+        yawgpu::wgpuInstanceRelease(instance);
+    }
+}
+
 unsafe fn create_metal_instance() -> native::WGPUInstance {
     let mut backend = YaWGPUInstanceBackendSelect {
         chain: native::WGPUChainedStruct {

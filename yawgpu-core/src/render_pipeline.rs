@@ -11,6 +11,8 @@ use yawgpu_hal::{
 };
 
 use crate::adapter::Feature;
+#[cfg(feature = "tiled")]
+use crate::adapter::TiledCapabilities;
 use crate::bind_group_layout::*;
 use crate::compute_pipeline::*;
 use crate::device::FeatureSet;
@@ -924,6 +926,27 @@ pub(crate) fn validate_subpass_pipeline_depth_stencil(
     {
         return Err(
             "subpass render pipeline depthStencil format must match the pass layout depth-stencil attachment format"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates the pipeline sample count against the whole pass layout when required.
+#[cfg(feature = "tiled")]
+pub(crate) fn validate_subpass_pipeline_layout_sample_count(
+    sample_count: u32,
+    pass_layout: &SubpassPassLayoutDescriptor,
+    caps: TiledCapabilities,
+) -> Result<(), String> {
+    if caps.uniform_sample_count
+        && pass_layout
+            .attachment_sample_counts()
+            .next()
+            .is_some_and(|count| count != sample_count)
+    {
+        return Err(
+            "subpass render pipeline multisample count must match the pass layout sample count on this backend"
                 .to_owned(),
         );
     }
@@ -7913,6 +7936,85 @@ fn fs() -> @builtin(frag_depth) f32 {
                 "subpass render pipeline multisample count must match the subpass attachment sample count"
                     .to_owned()
             )
+        );
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn subpass_pipeline_without_outputs_checks_uniform_sample_count_cap() {
+        let device = noop_device();
+        let mut layout = msaa_subpass_pass_layout(4, 4);
+        layout.subpasses[1].color_attachment_indices.clear();
+        layout.subpasses[1].input_attachments.clear();
+        let pass_layout = Arc::new(device.create_subpass_pass_layout(layout));
+        let caps = crate::subpass::tiled_capabilities_for_device(&device);
+        let uniform_caps = TiledCapabilities {
+            uniform_sample_count: true,
+            ..caps
+        };
+        let pass_layout_descriptor = pass_layout.descriptor();
+        let expected_error = concat!(
+            "subpass render pipeline multisample count must match ",
+            "the pass layout sample count on this backend",
+        );
+        assert_eq!(
+            validate_subpass_pipeline_layout_sample_count(1, pass_layout_descriptor, uniform_caps)
+                .err()
+                .as_deref(),
+            Some(expected_error),
+        );
+        assert_eq!(
+            validate_subpass_pipeline_layout_sample_count(4, pass_layout_descriptor, uniform_caps),
+            Ok(()),
+        );
+
+        let mut base = render_pipeline_descriptor(render_shader_module(&device));
+        base.fragment.as_mut().unwrap().targets[0] = ColorTargetState {
+            format: TextureFormat::from_raw(TextureFormat::UNDEFINED),
+            blend: None,
+            write_mask: 0,
+        };
+        assert_eq!(base.multisample.count, 1);
+        let pipeline = device.create_subpass_render_pipeline(SubpassRenderPipelineDescriptor {
+            base,
+            pass_layout,
+            subpass_index: 1,
+            error: None,
+        });
+        assert_eq!(pipeline.diagnostic(), None);
+        assert!(!pipeline.is_error());
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn subpass_pipeline_uses_depth_stencil_sample_count_without_defined_color_slots() {
+        let mut layout = msaa_subpass_pass_layout(4, 4);
+        layout.color_attachments = vec![AttachmentLayout {
+            format: TextureFormat::from_raw(TextureFormat::UNDEFINED),
+            sample_count: 1,
+        }];
+        layout.depth_stencil_attachment = Some(AttachmentLayout {
+            format: depth32_float(),
+            sample_count: 4,
+        });
+        layout.subpasses[0].color_attachment_indices.clear();
+        layout.subpasses[0].uses_depth_stencil = true;
+        layout.subpasses[1].color_attachment_indices.clear();
+        layout.subpasses[1].input_attachments.clear();
+
+        let caps = crate::adapter::tiled_capabilities_for_backend(HalBackend::Metal, 4);
+        assert_eq!(
+            validate_subpass_pipeline_layout_sample_count(1, &layout, caps)
+                .err()
+                .as_deref(),
+            Some(concat!(
+                "subpass render pipeline multisample count must match ",
+                "the pass layout sample count on this backend",
+            )),
+        );
+        assert_eq!(
+            validate_subpass_pipeline_layout_sample_count(4, &layout, caps),
+            Ok(()),
         );
     }
 

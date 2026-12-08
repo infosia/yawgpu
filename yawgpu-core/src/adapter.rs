@@ -285,9 +285,10 @@ pub enum Feature {
     Other(u32),
 }
 
-/// Stores tiled rendering limits exposed by the adapter.
+/// Stores tiled rendering capabilities exposed by the adapter.
 #[cfg(feature = "tiled")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TiledCapabilities {
     /// Maximum number of subpasses in one tiled render pass.
     pub max_subpasses: u32,
@@ -297,6 +298,9 @@ pub struct TiledCapabilities {
     pub max_input_attachments: u32,
     /// Estimated tile memory budget, in bytes.
     pub estimated_tile_memory_bytes: u32,
+    /// Whether all attachments in a subpass pass layout and all its pipelines
+    /// must share one sample count.
+    pub uniform_sample_count: bool,
 }
 
 /// Returns supported features.
@@ -423,27 +427,37 @@ fn add_tiled_features(features: &mut FeatureSet, backend: HalBackend) {
     }
 }
 
+/// Returns tiled rendering capabilities for a backend and its color attachment limit.
+#[cfg(feature = "tiled")]
+pub(crate) fn tiled_capabilities_for_backend(
+    backend: HalBackend,
+    max_color_attachments: u32,
+) -> TiledCapabilities {
+    if !tiled_features_supported(backend) {
+        return TiledCapabilities {
+            max_subpasses: 0,
+            max_subpass_color_attachments: 0,
+            max_input_attachments: 0,
+            estimated_tile_memory_bytes: 0,
+            uniform_sample_count: false,
+        };
+    }
+
+    TiledCapabilities {
+        max_subpasses: 4,
+        max_subpass_color_attachments: max_color_attachments,
+        max_input_attachments: max_color_attachments,
+        estimated_tile_memory_bytes: 256 * 1024,
+        uniform_sample_count: matches!(backend, HalBackend::Metal),
+    }
+}
+
 #[cfg(feature = "tiled")]
 impl Adapter {
     /// Returns tiled rendering capabilities for this adapter.
     #[must_use]
     pub fn tiled_capabilities(&self) -> TiledCapabilities {
-        if !tiled_features_supported(self.backend()) {
-            return TiledCapabilities {
-                max_subpasses: 0,
-                max_subpass_color_attachments: 0,
-                max_input_attachments: 0,
-                estimated_tile_memory_bytes: 0,
-            };
-        }
-
-        let limits = self.limits();
-        TiledCapabilities {
-            max_subpasses: 4,
-            max_subpass_color_attachments: limits.max_color_attachments,
-            max_input_attachments: limits.max_color_attachments,
-            estimated_tile_memory_bytes: 256 * 1024,
-        }
+        tiled_capabilities_for_backend(self.backend(), self.limits().max_color_attachments)
     }
 }
 
@@ -841,7 +855,32 @@ mod tests {
                 max_subpass_color_attachments: 0,
                 max_input_attachments: 0,
                 estimated_tile_memory_bytes: 0,
+                uniform_sample_count: false,
             }
+        );
+    }
+
+    #[cfg(feature = "tiled")]
+    #[test]
+    fn tiled_capabilities_require_uniform_sample_count_only_on_metal() {
+        for (backend, expected) in [
+            (HalBackend::Metal, true),
+            (HalBackend::Vulkan, false),
+            (HalBackend::Noop, false),
+        ] {
+            assert_eq!(
+                tiled_capabilities_for_backend(backend, 4).uniform_sample_count,
+                expected,
+            );
+        }
+
+        let adapter = noop_adapter();
+        let device = adapter
+            .create_device(None, &[], "", "")
+            .expect("Noop device creation should succeed");
+        assert_eq!(
+            adapter.tiled_capabilities(),
+            crate::subpass::tiled_capabilities_for_device(&device),
         );
     }
 }
