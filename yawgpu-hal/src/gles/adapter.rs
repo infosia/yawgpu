@@ -393,17 +393,16 @@ fn create_egl_device(
             }
         };
 
-    if let Err(err) = egl_state.egl.make_current(
-        egl_state.display,
-        Some(surface),
-        Some(surface),
-        Some(context),
-    ) {
-        eprintln!("yawgpu-gles: eglMakeCurrent(pbuffer) failed: {err:?}");
-        destroy_surface(&egl_state.egl, egl_state.display, surface);
-        destroy_context(&egl_state.egl, egl_state.display, context);
-        return Err(HalError::DeviceCreationFailed { backend: BACKEND });
-    }
+    let current =
+        match super::current::egl_current(&egl_state.egl, egl_state.display, surface, context) {
+            Ok(current) => current,
+            Err(err) => {
+                eprintln!("yawgpu-gles: eglMakeCurrent(pbuffer) failed: {err:?}");
+                destroy_surface(&egl_state.egl, egl_state.display, surface);
+                destroy_context(&egl_state.egl, egl_state.display, context);
+                return Err(HalError::DeviceCreationFailed { backend: BACKEND });
+            }
+        };
 
     let gl = unsafe {
         glow::Context::from_loader_function(|name| {
@@ -417,6 +416,7 @@ fn create_egl_device(
     let version = unsafe { gl.get_parameter_string(glow::VERSION) };
     let Some((major, minor)) = parse_gles_version(&version) else {
         eprintln!("yawgpu-gles: unable to parse GL_VERSION={version:?}");
+        drop(current);
         destroy_surface(&egl_state.egl, egl_state.display, surface);
         destroy_context(&egl_state.egl, egl_state.display, context);
         return Err(HalError::DeviceCreationFailed { backend: BACKEND });
@@ -425,6 +425,7 @@ fn create_egl_device(
         eprintln!(
             "yawgpu-gles: GLES {major}.{minor} below the required 3.1 (GL_VERSION={version:?})"
         );
+        drop(current);
         destroy_surface(&egl_state.egl, egl_state.display, surface);
         destroy_context(&egl_state.egl, egl_state.display, context);
         return Err(HalError::DeviceCreationFailed { backend: BACKEND });
@@ -497,12 +498,15 @@ pub(super) fn query_egl_adapter_caps(
         }
     };
 
-    if let Err(err) = egl.make_current(display, Some(surface), Some(surface), Some(context)) {
-        eprintln!("yawgpu-gles: eglMakeCurrent(limit probe) failed: {err:?}");
-        destroy_surface(egl, display, surface);
-        destroy_context(egl, display, context);
-        return Err(HalError::BackendUnavailable { backend: BACKEND });
-    }
+    let current = match super::current::egl_current(egl, display, surface, context) {
+        Ok(current) => current,
+        Err(err) => {
+            eprintln!("yawgpu-gles: eglMakeCurrent(limit probe) failed: {err:?}");
+            destroy_surface(egl, display, surface);
+            destroy_context(egl, display, context);
+            return Err(HalError::BackendUnavailable { backend: BACKEND });
+        }
+    };
 
     let gl = unsafe {
         glow::Context::from_loader_function(|name| {
@@ -517,7 +521,7 @@ pub(super) fn query_egl_adapter_caps(
             "yawgpu-gles: unable to parse GL_VERSION during limit probe: {:?}",
             driver.version
         );
-        let _ = egl.make_current(display, None, None, None);
+        drop(current);
         destroy_surface(egl, display, surface);
         destroy_context(egl, display, context);
         return Err(HalError::BackendUnavailable { backend: BACKEND });
@@ -527,14 +531,14 @@ pub(super) fn query_egl_adapter_caps(
             "yawgpu-gles: limit probe found GLES {major}.{minor} below the required 3.1 (GL_VERSION={:?})",
             driver.version
         );
-        let _ = egl.make_current(display, None, None, None);
+        drop(current);
         destroy_surface(egl, display, surface);
         destroy_context(egl, display, context);
         return Err(HalError::BackendUnavailable { backend: BACKEND });
     }
     let extensions = gl.supported_extensions();
     let caps = query_gles_adapter_caps(&gl, extensions);
-    let _ = egl.make_current(display, None, None, None);
+    drop(current);
     destroy_surface(egl, display, surface);
     destroy_context(egl, display, context);
     Ok((caps, driver))

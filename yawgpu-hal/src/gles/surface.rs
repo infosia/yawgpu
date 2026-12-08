@@ -55,18 +55,13 @@ impl Drop for GlesSurfaceInner {
                 if let GlesInstanceInner::Egl(egl_state) = kind.instance.as_ref() {
                     let _ = egl_state
                         .egl
-                        .make_current(egl_state.display, None, None, None);
-                    let _ = egl_state
-                        .egl
                         .destroy_surface(egl_state.display, kind.window_surface);
                 }
             }
             #[cfg(windows)]
             GlesSurfaceKind::Wgl(kind) => {
-                // `release_surface_dc` is `wglMakeCurrent(NULL,NULL)` (per-thread)
-                // + `ReleaseDC(hwnd, hdc)` (per-HDC). Neither races with device-
-                // side GL operations on other threads, so no make-current lock
-                // is needed — symmetric with the EGL arm above.
+                // The surface is no longer used; releasing its DC preserves
+                // the calling thread's unrelated current context.
                 super::wgl::release_surface_dc(&kind.surface);
             }
         }
@@ -279,22 +274,16 @@ fn set_swap_interval(
         GlesSurfaceKind::Egl(kind) => {
             let egl_state = egl_instance(&kind.instance)?;
             let device_state = egl_device(device)?;
-            egl_state
-                .egl
-                .make_current(
-                    egl_state.display,
-                    Some(kind.window_surface),
-                    Some(kind.window_surface),
-                    Some(device_state.context),
-                )
-                .map_err(|_| HalError::SwapchainCreationFailed {
-                    backend: BACKEND,
-                    message: "eglMakeCurrent(window) failed",
-                })?;
-            let _restore = RestoreCurrent::Egl {
-                instance: &kind.instance,
-                device,
-            };
+            let _current = super::current::egl_current(
+                &egl_state.egl,
+                egl_state.display,
+                kind.window_surface,
+                device_state.context,
+            )
+            .map_err(|_| HalError::SwapchainCreationFailed {
+                backend: BACKEND,
+                message: "eglMakeCurrent(window) failed",
+            })?;
             egl_state
                 .egl
                 .swap_interval(egl_state.display, interval)
@@ -306,13 +295,12 @@ fn set_swap_interval(
         #[cfg(windows)]
         GlesSurfaceKind::Wgl(kind) => {
             let device_state = wgl_device(device)?;
-            device_state
+            let _current = device_state
                 .make_current_on_hdc(kind.surface.hdc())
                 .map_err(|_| HalError::SwapchainCreationFailed {
                     backend: BACKEND,
                     message: "wglMakeCurrent(window) failed",
                 })?;
-            let _restore = RestoreCurrent::Wgl { device };
             super::wgl::swap_interval(interval);
             Ok(())
         }
@@ -331,22 +319,16 @@ fn blit_and_swap(
         GlesSurfaceKind::Egl(kind) => {
             let egl_state = egl_instance(&kind.instance)?;
             let device_state = egl_device(device)?;
-            egl_state
-                .egl
-                .make_current(
-                    egl_state.display,
-                    Some(kind.window_surface),
-                    Some(kind.window_surface),
-                    Some(device_state.context),
-                )
-                .map_err(|_| HalError::PresentFailed {
-                    backend: BACKEND,
-                    message: "eglMakeCurrent(window) failed",
-                })?;
-            let _restore = RestoreCurrent::Egl {
-                instance: &kind.instance,
-                device,
-            };
+            let _current = super::current::egl_current(
+                &egl_state.egl,
+                egl_state.display,
+                kind.window_surface,
+                device_state.context,
+            )
+            .map_err(|_| HalError::PresentFailed {
+                backend: BACKEND,
+                message: "eglMakeCurrent(window) failed",
+            })?;
             blit_back_buffer_to_window(&device_state.gl, back_buffer_texture, width, height)?;
             egl_state
                 .egl
@@ -359,45 +341,9 @@ fn blit_and_swap(
         #[cfg(windows)]
         GlesSurfaceKind::Wgl(kind) => {
             let device_state = wgl_device(device)?;
-            device_state.make_current_on_hdc(kind.surface.hdc())?;
-            let _restore = RestoreCurrent::Wgl { device };
+            let _current = device_state.make_current_on_hdc(kind.surface.hdc())?;
             blit_back_buffer_to_window(device_state.gl(), back_buffer_texture, width, height)?;
             super::wgl::swap_buffers(kind.surface.hdc())
-        }
-    }
-}
-
-enum RestoreCurrent<'a> {
-    Egl {
-        instance: &'a Arc<GlesInstanceInner>,
-        device: &'a Arc<GlesDeviceInner>,
-    },
-    #[cfg(windows)]
-    Wgl { device: &'a Arc<GlesDeviceInner> },
-}
-
-impl Drop for RestoreCurrent<'_> {
-    fn drop(&mut self) {
-        match self {
-            RestoreCurrent::Egl { instance, device } => {
-                let (Some(instance), Some(device)) =
-                    (egl_instance(instance).ok(), egl_device(device).ok())
-                else {
-                    return;
-                };
-                let _ = instance.egl.make_current(
-                    instance.display,
-                    Some(device.surface),
-                    Some(device.surface),
-                    Some(device.context),
-                );
-            }
-            #[cfg(windows)]
-            RestoreCurrent::Wgl { device } => {
-                if let Ok(device) = wgl_device(device) {
-                    device.restore_current();
-                }
-            }
         }
     }
 }

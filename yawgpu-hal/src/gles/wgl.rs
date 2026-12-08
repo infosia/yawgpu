@@ -11,20 +11,17 @@ use std::sync::Arc;
 
 use glow::HasContext;
 use parking_lot::{Mutex, MutexGuard};
-use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HMODULE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
 use windows_sys::Win32::Graphics::OpenGL::{
-    wglCreateContext, wglDeleteContext, wglGetProcAddress, wglMakeCurrent, HGLRC,
+    wglCreateContext, wglDeleteContext, wglGetCurrentContext, wglGetCurrentDC, wglGetProcAddress,
+    wglMakeCurrent, HGLRC,
 };
 use windows_sys::Win32::Graphics::OpenGL::{
     ChoosePixelFormat, SetPixelFormat, SwapBuffers, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW,
     PFD_MAIN_PLANE, PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA, PIXELFORMATDESCRIPTOR,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, UnregisterClassW,
-    CW_USEDEFAULT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
-};
 
 use super::adapter::{
     detect_base_vertex_support, detect_color_render_caps, detect_cube_map_array_support,
@@ -37,6 +34,7 @@ use super::device::{
 };
 use super::format::GlesColorRenderCaps;
 use super::sampler::create_nearest_placeholder_sampler;
+use super::wgl_window_thread::{create_helper_window, destroy_helper_window};
 use super::BACKEND;
 use crate::HalError;
 
@@ -44,7 +42,6 @@ const WGL_CONTEXT_MAJOR_VERSION_ARB: i32 = 0x2091;
 const WGL_CONTEXT_MINOR_VERSION_ARB: i32 = 0x2092;
 const WGL_CONTEXT_PROFILE_MASK_ARB: i32 = 0x9126;
 const WGL_CONTEXT_ES2_PROFILE_BIT_EXT: i32 = 0x0000_0004;
-static NEXT_CLASS_ID: AtomicU64 = AtomicU64::new(1);
 static REPORTED_MISSING_SWAP_INTERVAL: AtomicBool = AtomicBool::new(false);
 
 type WglCreateContextAttribsArbFn =
@@ -55,22 +52,14 @@ type WglSwapIntervalExtFn = unsafe extern "system" fn(interval: i32) -> i32;
 pub(super) struct WglInstanceState {
     opengl32: HMODULE,
     hinstance: HMODULE,
-    class_name: Vec<u16>,
 }
 
-// SAFETY: The handles are immutable process/window-class handles. Context use
-// is synchronized at the device level.
+// SAFETY: The immutable handles reference the executable and the loaded opengl32
+// module; neither is thread-affine. Window classes belong to the dedicated owner
+// thread, and context use is synchronized at the device level.
 unsafe impl Send for WglInstanceState {}
 // SAFETY: See the `Send` impl.
 unsafe impl Sync for WglInstanceState {}
-
-impl Drop for WglInstanceState {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = UnregisterClassW(self.class_name.as_ptr(), self.hinstance);
-        }
-    }
-}
 
 impl WglInstanceState {
     pub(super) fn new() -> Result<Self, HalError> {
@@ -89,33 +78,9 @@ impl WglInstanceState {
             return Err(HalError::BackendUnavailable { backend: BACKEND });
         }
 
-        let class_id = NEXT_CLASS_ID.fetch_add(1, Ordering::Relaxed);
-        let class_name: Vec<u16> = format!("yawgpu_wgl_helper_{class_id}\0")
-            .encode_utf16()
-            .collect();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
-            lpfnWndProc: Some(default_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: std::ptr::null_mut(),
-            hCursor: std::ptr::null_mut(),
-            hbrBackground: std::ptr::null_mut(),
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr(),
-            hIconSm: std::ptr::null_mut(),
-        };
-        if unsafe { RegisterClassExW(&wc) } == 0 {
-            eprintln!("yawgpu-gles: RegisterClassExW failed");
-            return Err(HalError::BackendUnavailable { backend: BACKEND });
-        }
-
         Ok(Self {
             opengl32,
             hinstance,
-            class_name,
         })
     }
 
@@ -150,17 +115,28 @@ pub(super) fn query_adapter_caps(
     wgl_state: &WglInstanceState,
 ) -> Result<(super::adapter::GlesAdapterCaps, GlesDriverInfo), HalError> {
     let state = WglDeviceState::create(instance, wgl_state)?;
-    let caps = query_gles_adapter_caps(&state.gl, state.gl.supported_extensions());
-    Ok((caps, query_gles_driver_info(&state.gl)))
+    state.with_current_context(|gl| {
+        let caps = query_gles_adapter_caps(gl, gl.supported_extensions());
+        (caps, query_gles_driver_info(gl))
+    })
 }
 
-unsafe extern "system" fn default_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+/// Saves the caller's WGL binding and restores it when the scope ends.
+fn scoped_current(hdc: HDC, context: HGLRC) -> Result<impl Drop, HalError> {
+    // SAFETY: These queries read only the calling thread's current binding.
+    let previous = unsafe { (wglGetCurrentDC(), wglGetCurrentContext()) };
+    super::current::ScopedCurrent::new(previous, (hdc, context), |(dc, context)| {
+        // SAFETY: Handles are live for the enclosing operation or the saved
+        // caller-owned binding; null/null detaches the current context.
+        if unsafe { wglMakeCurrent(dc, context) } == 0 {
+            Err(HalError::QueueSubmissionFailed {
+                backend: BACKEND,
+                message: "wglMakeCurrent failed".into(),
+            })
+        } else {
+            Ok(())
+        }
+    })
 }
 
 pub(super) struct WglDeviceState {
@@ -205,25 +181,23 @@ unsafe impl Sync for WglDeviceState {}
 
 impl Drop for WglDeviceState {
     fn drop(&mut self) {
-        unsafe {
-            let _ = wglMakeCurrent(self.hdc, self.hglrc);
-            if let Ok(sampler) = self.placeholder_sampler.as_ref() {
-                self.gl.delete_sampler(*sampler);
-            }
-            for cached in self.texture_to_buffer_compute_programs.get_mut().drain() {
-                self.gl.delete_program(cached.1.program);
-            }
-            let _ = wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-            if !self.hglrc.is_null() {
-                let _ = wglDeleteContext(self.hglrc);
-            }
-            if !self.hdc.is_null() && !self.hwnd.is_null() {
-                let _ = ReleaseDC(self.hwnd, self.hdc);
-            }
-            if !self.hwnd.is_null() {
-                let _ = DestroyWindow(self.hwnd);
+        let _lock = self.current_lock.lock();
+        if let Ok(_current) = scoped_current(self.hdc, self.hglrc) {
+            // SAFETY: The successful scope guarantees our context is current.
+            unsafe {
+                if let Ok(sampler) = self.placeholder_sampler.as_ref() {
+                    self.gl.delete_sampler(*sampler);
+                }
+                for cached in self.texture_to_buffer_compute_programs.get_mut().drain() {
+                    self.gl.delete_program(cached.1.program);
+                }
             }
         }
+        // SAFETY: Final device ownership permits deletion even if binding failed.
+        unsafe {
+            let _ = wglDeleteContext(self.hglrc);
+        }
+        destroy_helper_window(self.hwnd, self.hdc);
     }
 }
 
@@ -232,39 +206,25 @@ impl WglDeviceState {
         _instance: Arc<super::instance::GlesInstanceInner>,
         wgl_state: &WglInstanceState,
     ) -> Result<Self, HalError> {
-        let hwnd = create_helper_window(wgl_state)?;
-        let hdc = unsafe { GetDC(hwnd) };
-        if hdc.is_null() {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-            return Err(HalError::DeviceCreationFailed { backend: BACKEND });
-        }
+        let (hwnd, hdc) = create_helper_window(wgl_state.hinstance)?;
 
         if !set_pixel_format(hdc) {
-            unsafe {
-                let _ = ReleaseDC(hwnd, hdc);
-                let _ = DestroyWindow(hwnd);
-            }
+            destroy_helper_window(hwnd, hdc);
             return Err(HalError::DeviceCreationFailed { backend: BACKEND });
         }
 
         let dummy_context = unsafe { wglCreateContext(hdc) };
         if dummy_context.is_null() {
-            unsafe {
-                let _ = ReleaseDC(hwnd, hdc);
-                let _ = DestroyWindow(hwnd);
-            }
+            destroy_helper_window(hwnd, hdc);
             return Err(HalError::DeviceCreationFailed { backend: BACKEND });
         }
-        if unsafe { wglMakeCurrent(hdc, dummy_context) } == 0 {
-            unsafe {
-                let _ = wglDeleteContext(dummy_context);
-                let _ = ReleaseDC(hwnd, hdc);
-                let _ = DestroyWindow(hwnd);
+        let dummy_current = match scoped_current(hdc, dummy_context) {
+            Ok(current) => current,
+            Err(_) => {
+                destroy_context_and_window(dummy_context, hwnd, hdc);
+                return Err(HalError::DeviceCreationFailed { backend: BACKEND });
             }
-            return Err(HalError::DeviceCreationFailed { backend: BACKEND });
-        }
+        };
 
         let Some(create_context_attribs) =
             load_wgl_proc::<WglCreateContextAttribsArbFn>("wglCreateContextAttribsARB")
@@ -272,7 +232,8 @@ impl WglDeviceState {
             eprintln!(
                 "yawgpu-gles: wglCreateContextAttribsARB not found; host GL driver lacks WGL_ARB_create_context"
             );
-            destroy_dummy_and_window(dummy_context, hwnd, hdc);
+            drop(dummy_current);
+            destroy_context_and_window(dummy_context, hwnd, hdc);
             return Err(HalError::DeviceCreationFailed { backend: BACKEND });
         };
 
@@ -297,7 +258,8 @@ impl WglDeviceState {
                 });
         if !es_profile_supported {
             eprintln!("yawgpu-gles: ES profile not supported by the host GL driver");
-            destroy_dummy_and_window(dummy_context, hwnd, hdc);
+            drop(dummy_current);
+            destroy_context_and_window(dummy_context, hwnd, hdc);
             return Err(HalError::DeviceCreationFailed { backend: BACKEND });
         }
 
@@ -311,29 +273,26 @@ impl WglDeviceState {
             0,
         ];
         let hglrc = unsafe { create_context_attribs(hdc, std::ptr::null_mut(), attribs.as_ptr()) };
+        drop(dummy_current);
+        // SAFETY: The dummy context has been detached by the scope above.
         unsafe {
-            let _ = wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
             let _ = wglDeleteContext(dummy_context);
         }
         if hglrc.is_null() {
             eprintln!(
                 "yawgpu-gles: wglCreateContextAttribsARB(ES 3.1) failed; host driver may lack WGL_EXT_create_context_es2_profile"
             );
-            unsafe {
-                let _ = ReleaseDC(hwnd, hdc);
-                let _ = DestroyWindow(hwnd);
-            }
+            destroy_helper_window(hwnd, hdc);
             return Err(HalError::DeviceCreationFailed { backend: BACKEND });
         }
 
-        if unsafe { wglMakeCurrent(hdc, hglrc) } == 0 {
-            unsafe {
-                let _ = wglDeleteContext(hglrc);
-                let _ = ReleaseDC(hwnd, hdc);
-                let _ = DestroyWindow(hwnd);
+        let current = match scoped_current(hdc, hglrc) {
+            Ok(current) => current,
+            Err(_) => {
+                destroy_context_and_window(hglrc, hwnd, hdc);
+                return Err(HalError::DeviceCreationFailed { backend: BACKEND });
             }
-            return Err(HalError::DeviceCreationFailed { backend: BACKEND });
-        }
+        };
 
         let opengl32 = wgl_state.opengl32;
         let gl =
@@ -342,22 +301,16 @@ impl WglDeviceState {
         eprintln!("yawgpu-gles: WGL GL_VERSION={version:?}");
         let Some((major, minor)) = parse_gles_version(&version) else {
             eprintln!("yawgpu-gles: unable to parse GL_VERSION={version:?}");
-            unsafe {
-                let _ = wglDeleteContext(hglrc);
-                let _ = ReleaseDC(hwnd, hdc);
-                let _ = DestroyWindow(hwnd);
-            }
+            drop(current);
+            destroy_context_and_window(hglrc, hwnd, hdc);
             return Err(HalError::DeviceCreationFailed { backend: BACKEND });
         };
         if (major, minor) < (3, 1) {
             eprintln!(
                 "yawgpu-gles: GLES {major}.{minor} below the required 3.1 (GL_VERSION={version:?})"
             );
-            unsafe {
-                let _ = wglDeleteContext(hglrc);
-                let _ = ReleaseDC(hwnd, hdc);
-                let _ = DestroyWindow(hwnd);
-            }
+            drop(current);
+            destroy_context_and_window(hglrc, hwnd, hdc);
             return Err(HalError::DeviceCreationFailed { backend: BACKEND });
         }
 
@@ -371,7 +324,13 @@ impl WglDeviceState {
         let supports_texture_view =
             detect_texture_view_support((major, minor), extensions) && texture_view.is_some();
         let supports_cube_map_array = detect_cube_map_array_support((major, minor), extensions);
+        // SAFETY: The new context is current throughout initialization.
+        unsafe {
+            gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
+        }
+        // SAFETY: The new context remains current until initialization completes.
         let placeholder_sampler = unsafe { create_nearest_placeholder_sampler(&gl) };
+        drop(current);
 
         Ok(Self {
             hwnd,
@@ -401,20 +360,12 @@ impl WglDeviceState {
         &self.gl
     }
 
-    pub(super) fn make_current_on_hdc(&self, hdc: HDC) -> Result<(), HalError> {
-        if unsafe { wglMakeCurrent(hdc, self.hglrc) } == 0 {
-            return Err(HalError::PresentFailed {
-                backend: BACKEND,
-                message: "wglMakeCurrent(window) failed",
-            });
-        }
-        Ok(())
-    }
-
-    pub(super) fn restore_current(&self) {
-        unsafe {
-            let _ = wglMakeCurrent(self.hdc, self.hglrc);
-        }
+    /// Binds a drawable; the caller holds current_lock until the returned guard drops.
+    pub(super) fn make_current_on_hdc(&self, hdc: HDC) -> Result<impl Drop, HalError> {
+        scoped_current(hdc, self.hglrc).map_err(|_| HalError::PresentFailed {
+            backend: BACKEND,
+            message: "wglMakeCurrent(window) failed",
+        })
     }
 
     pub(super) fn with_current_context<R>(
@@ -422,12 +373,7 @@ impl WglDeviceState {
         f: impl FnOnce(&glow::Context) -> R,
     ) -> Result<R, HalError> {
         let _guard = self.current_lock.lock();
-        if unsafe { wglMakeCurrent(self.hdc, self.hglrc) } == 0 {
-            return Err(HalError::QueueSubmissionFailed {
-                backend: BACKEND,
-                message: "wglMakeCurrent failed".to_string(),
-            });
-        }
+        let _current = scoped_current(self.hdc, self.hglrc)?;
         Ok(f(&self.gl))
     }
 }
@@ -455,7 +401,6 @@ impl WglSurfaceState {
 
 pub(super) fn release_surface_dc(surface: &WglSurfaceState) {
     unsafe {
-        let _ = wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
         let _ = ReleaseDC(surface.hwnd(), surface.hdc());
     }
 }
@@ -485,31 +430,6 @@ pub(super) fn swap_interval(interval: i32) {
     }
 }
 
-fn create_helper_window(wgl_state: &WglInstanceState) -> Result<HWND, HalError> {
-    let window_name: Vec<u16> = "yawgpu wgl helper\0".encode_utf16().collect();
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            wgl_state.class_name.as_ptr(),
-            window_name.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1,
-            1,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            wgl_state.hinstance,
-            std::ptr::null(),
-        )
-    };
-    if hwnd.is_null() {
-        Err(HalError::DeviceCreationFailed { backend: BACKEND })
-    } else {
-        Ok(hwnd)
-    }
-}
-
 fn set_pixel_format(hdc: HDC) -> bool {
     let pfd = build_pixel_format_descriptor();
     let pixel_format = unsafe { ChoosePixelFormat(hdc, &pfd) };
@@ -530,13 +450,13 @@ fn build_pixel_format_descriptor() -> PIXELFORMATDESCRIPTOR {
     pfd
 }
 
-fn destroy_dummy_and_window(dummy_context: HGLRC, hwnd: HWND, hdc: HDC) {
+/// Deletes a detached bootstrap context and posts its helper window for destruction.
+fn destroy_context_and_window(context: HGLRC, hwnd: HWND, hdc: HDC) {
+    // SAFETY: The caller has ended its current-context scope before cleanup.
     unsafe {
-        let _ = wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-        let _ = wglDeleteContext(dummy_context);
-        let _ = ReleaseDC(hwnd, hdc);
-        let _ = DestroyWindow(hwnd);
+        let _ = wglDeleteContext(context);
     }
+    destroy_helper_window(hwnd, hdc);
 }
 
 fn load_gl_func(opengl32: HMODULE, name: &str) -> *const std::ffi::c_void {

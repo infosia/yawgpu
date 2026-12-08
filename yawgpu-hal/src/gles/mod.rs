@@ -14,6 +14,8 @@
 
 mod adapter;
 mod buffer;
+/// Scoped context binding shared by EGL and WGL.
+mod current;
 mod device;
 mod egl;
 mod exit_guard;
@@ -26,6 +28,9 @@ mod surface;
 mod texture;
 #[cfg(windows)]
 mod wgl;
+/// Process-wide owner of WGL helper windows.
+#[cfg(windows)]
+mod wgl_window_thread;
 
 pub use adapter::GlesAdapter;
 pub use buffer::GlesBuffer;

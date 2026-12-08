@@ -215,25 +215,23 @@ impl Drop for EglDeviceState {
             return;
         }
         if let GlesInstanceInner::Egl(egl_state) = self.instance.as_ref() {
-            let _ = egl_state.egl.make_current(
+            let _lock = self.current_lock.lock();
+            if let Ok(_current) = super::current::egl_current(
+                &egl_state.egl,
                 egl_state.display,
-                Some(self.surface),
-                Some(self.surface),
-                Some(self.context),
-            );
-            if let Ok(sampler) = self.placeholder_sampler.as_ref() {
+                self.surface,
+                self.context,
+            ) {
+                // SAFETY: The successful binding scope guarantees our context is current.
                 unsafe {
-                    self.gl.delete_sampler(*sampler);
+                    if let Ok(sampler) = self.placeholder_sampler.as_ref() {
+                        self.gl.delete_sampler(*sampler);
+                    }
+                    for cached in self.texture_to_buffer_compute_programs.get_mut().drain() {
+                        self.gl.delete_program(cached.1.program);
+                    }
                 }
             }
-            for cached in self.texture_to_buffer_compute_programs.get_mut().drain() {
-                unsafe {
-                    self.gl.delete_program(cached.1.program);
-                }
-            }
-            let _ = egl_state
-                .egl
-                .make_current(egl_state.display, None, None, None);
             let _ = egl_state
                 .egl
                 .destroy_surface(egl_state.display, self.surface);
@@ -430,18 +428,12 @@ impl EglDeviceState {
         }
         let _guard = self.current_lock.lock();
         let instance = self.egl_instance()?;
-        instance
-            .egl
-            .make_current(
-                instance.display,
-                Some(self.surface),
-                Some(self.surface),
-                Some(self.context),
-            )
-            .map_err(|_| HalError::QueueSubmissionFailed {
-                backend: BACKEND,
-                message: "eglMakeCurrent failed".to_string(),
-            })?;
+        let _current = super::current::egl_current(
+            &instance.egl,
+            instance.display,
+            self.surface,
+            self.context,
+        )?;
         Ok(f(&self.gl))
     }
 }
@@ -461,6 +453,8 @@ impl std::fmt::Debug for GlesDevice {
 }
 
 impl GlesDevice {
+    /// Initializes device state and issues GL calls; the caller must keep its
+    /// `current::egl_current` binding scope active throughout this function.
     pub(super) fn from_egl(
         instance: Arc<GlesInstanceInner>,
         context: EglContext,
@@ -495,7 +489,6 @@ impl GlesDevice {
 
     #[cfg(windows)]
     pub(super) fn from_wgl(state: super::wgl::WglDeviceState) -> Self {
-        unsafe { state.gl().enable(glow::PRIMITIVE_RESTART_FIXED_INDEX) };
         let inner = Arc::new(GlesDeviceInner::Wgl(state));
         let queue = GlesQueue::new(Arc::clone(&inner));
         Self { inner, queue }

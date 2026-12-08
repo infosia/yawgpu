@@ -83,6 +83,11 @@ path = "tests/e2e_gles_indirect_dispatch.rs"
 required-features = ["gles"]
 
 [[test]]
+name = "e2e_gles_cross_thread"
+path = "tests/e2e_gles_cross_thread.rs"
+required-features = ["gles"]
+
+[[test]]
 name = "e2e_gles_process_exit"
 path = "tests/e2e_gles_process_exit.rs"
 required-features = ["gles"]

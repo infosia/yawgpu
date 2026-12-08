@@ -139,7 +139,7 @@ independent investigation.
 | D7 | Cube / cube-array colour attachments; framebuffer fetch via `EXT_shader_framebuffer_fetch`; compressed-format advertisement. | S–M / M / M | `specs/blocks/67-gles-backend.md:254, 265`; `specs/tracking/format-completeness-audit.md:34-37` |
 | D8 | Latent self-deadlock: `Drop` impls of GLES buffer / pipeline / sampler / texture inners acquire `with_current_context`; dropping the last `Arc` inside a context closure re-deadlocks. A guard is cheap. | S | `specs/tracking/cts-gles-sweep-0705.md:136-145` |
 | D9 | `unorm8x4-bgra` renders R/B swapped on hosts without `EXT/ARB_vertex_array_bgra` (execution-only divergence; shader swizzle emulation deferred). | M | `specs/blocks/67-gles-backend.md:786-790` |
-| D10 | **Manual verification owed**: ANGLE re-confirmation after the Tint migration. Windows WGL passed 38 of 39 e2e at the Block 118 pin; `e2e_gles_process_exit` crashes on every run because F-153's exit guard is armed only on the EGL path. | Manual | `specs/tracking/tint-integration-refactor.md:219-221`; `specs/blocks/118-dawn-v20261030-bump.md` |
+| D10 | **Manual verification owed**: ANGLE re-confirmation after the Tint migration. The Windows WGL `e2e_gles_process_exit` crash is **fixed by Block 177** (root cause: the WGL helper window died with its creating thread, and teardown issued GL without a current context; not F-153). WGL e2e is 40/40. Still owed: ANGLE re-confirmation and the Linux EGL run of Block 177. | Manual | `specs/tracking/tint-integration-refactor.md:219-221`; `specs/blocks/118-dawn-v20261030-bump.md` |
 
 Permanent / catalogued Tier-2 rejections (not backlog, listed for
 completeness): vertex-stage storage images, `rg32*` storage formats,
