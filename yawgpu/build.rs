@@ -36,6 +36,12 @@ fn is_identifier(text: &str) -> bool {
 
 fn parse_integer_macro(body: &str) -> Option<(&str, &str)> {
     let inner = body.strip_prefix('(')?.strip_suffix(')')?.trim();
+    // MSVC's <stdint.h> defines UINT32_MAX as `0xffffffffui32`, which bindgen
+    // cannot evaluate, so without this the constant is silently absent on
+    // Windows MSVC targets.
+    if inner == "UINT32_MAX" {
+        return Some(("u32", "u32::MAX"));
+    }
     if let Some(cast) = inner.strip_prefix('(') {
         let (ty, value) = cast.split_once(')')?;
         let ty = ty.trim();
@@ -92,7 +98,8 @@ fn add_header_macros(mut builder: bindgen::Builder, headers: [&str; 2]) -> bindg
                 .split("UINT32_C")
                 .skip(1)
                 .any(|tail| tail.trim_start().starts_with('('));
-            if !(is_cast || uses_uint32_c) {
+            let uses_uint32_max = body.contains("UINT32_MAX");
+            if !(is_cast || uses_uint32_c || uses_uint32_max) {
                 continue;
             }
 

@@ -63,8 +63,24 @@ R4. Remove the `ExtensionMacroTypes` parse callback, because R2 makes it unused.
 existing blocklist and `raw_line`s for `WGPU_WHOLE_MAP_SIZE`, `WGPU_WHOLE_SIZE`,
 `WGPU_LIMIT_U64_UNDEFINED` and `WGPU_STRLEN` stay unchanged.
 
-R5. The other constants in the generated `bindings.rs` stay as they are. bindgen evaluates
-macros such as `(UINT32_MAX)` itself.
+R5. The other constants in the generated `bindings.rs` stay as they are.
+
+R6 (Windows follow-up, 2026-12-10). `#define NAME (UINT32_MAX)` becomes
+`pub const NAME: u32 = u32::MAX;`, and a `#define WGPU...` line that contains `UINT32_MAX`
+in any other shape fails the build under R3. R5 originally assumed bindgen evaluates
+`(UINT32_MAX)` itself. That holds with glibc and the Apple SDK, but MSVC's `<stdint.h>`
+defines `UINT32_MAX` as `0xffffffffui32`. bindgen cannot parse that suffix, and only the
+removed clang fallback had supplied the value. So on Windows MSVC the six `*_UNDEFINED`
+constants below were silently absent, and `yawgpu` failed to compile with 7 E0425
+errors in `conv/{descriptors,enums,limits}.rs`:
+- `WGPU_ARRAY_LAYER_COUNT_UNDEFINED`
+- `WGPU_COPY_STRIDE_UNDEFINED`
+- `WGPU_DEPTH_SLICE_UNDEFINED`
+- `WGPU_LIMIT_U32_UNDEFINED`
+- `WGPU_MIP_LEVEL_COUNT_UNDEFINED`
+- `WGPU_QUERY_SET_INDEX_UNDEFINED`
+
+The `UINT64_MAX` / `SIZE_MAX` macros were already pinned by the R4 `raw_line`s.
 
 ## Tests
 
@@ -90,6 +106,18 @@ The build script has no unit-test harness, and `yawgpu/src/conv/feature.rs` and
   their Rust values stay hand-copied in `yawgpu/src/lib.rs`, unchanged by this block.
 
 ## Verification
+
+R6 on Windows 11 (MSVC host, 2026-12-10):
+- The host `bindings.rs` contains the six `*_UNDEFINED` constants as `u32::MAX`, plus
+  `WGPU_TRUE`/`WGPU_FALSE` and the 5 cast constants.
+- `cargo build --workspace --all-targets` passes, both default and with
+  `--features yawgpu/vulkan,yawgpu/gles`.
+- `cargo build --release -p yawgpu --features vulkan` passes.
+- `cargo test --workspace` passes: 1543 tests.
+- clippy `-D warnings` is clean in both configurations, and so is `cargo fmt --check`.
+- No scratch file is written under `yawgpu/`.
+
+Original verification (macOS host):
 
 - `cargo build -p yawgpu --release --target aarch64-apple-ios` with `--features metal` and
   `--features metal,tiled`: exit 0. `libyawgpu.dylib` exports `wgpuCreateInstance` (and
