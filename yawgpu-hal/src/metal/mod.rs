@@ -97,21 +97,32 @@ enum MetalGpuFamily {
     Mac2,
 }
 
-impl MetalGpuFamily {
-    fn is_apple(self) -> bool {
-        matches!(
-            self,
-            Self::Apple1
-                | Self::Apple2
-                | Self::Apple3
-                | Self::Apple4
-                | Self::Apple5
-                | Self::Apple6
-                | Self::Apple7
-                | Self::Apple8
-                | Self::Apple9
-        )
+const APPLE_GPU_FAMILIES: [(MTLGPUFamily, MetalGpuFamily); 9] = [
+    (MTLGPUFamily::Apple9, MetalGpuFamily::Apple9),
+    (MTLGPUFamily::Apple8, MetalGpuFamily::Apple8),
+    (MTLGPUFamily::Apple7, MetalGpuFamily::Apple7),
+    (MTLGPUFamily::Apple6, MetalGpuFamily::Apple6),
+    (MTLGPUFamily::Apple5, MetalGpuFamily::Apple5),
+    (MTLGPUFamily::Apple4, MetalGpuFamily::Apple4),
+    (MTLGPUFamily::Apple3, MetalGpuFamily::Apple3),
+    (MTLGPUFamily::Apple2, MetalGpuFamily::Apple2),
+    (MTLGPUFamily::Apple1, MetalGpuFamily::Apple1),
+];
+
+fn select_gpu_family(is_macos: bool, supports: impl Fn(MTLGPUFamily) -> bool) -> MetalGpuFamily {
+    if is_macos && supports(MTLGPUFamily::Mac2) {
+        return MetalGpuFamily::Mac2;
     }
+    APPLE_GPU_FAMILIES
+        .iter()
+        .find_map(|&(family, limits_family)| supports(family).then_some(limits_family))
+        .unwrap_or(MetalGpuFamily::Mac1)
+}
+
+fn supports_apple_gpu_family(supports: impl Fn(MTLGPUFamily) -> bool) -> bool {
+    APPLE_GPU_FAMILIES
+        .iter()
+        .any(|&(family, _)| supports(family))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -340,7 +351,7 @@ impl MetalAdapter {
         limits.max_dynamic_storage_buffers_per_pipeline_layout = 11;
         limits.max_vertex_attributes =
             limits.max_vertex_buffers * mtl.max_vertex_attribs_per_descriptor;
-        limits.max_inter_stage_shader_variables = if family.is_apple() {
+        limits.max_inter_stage_shader_variables = if self.is_apple_gpu() {
             mtl.max_fragment_inputs
                 .min(mtl.max_fragment_input_components / 4)
         } else {
@@ -377,29 +388,13 @@ impl MetalAdapter {
     }
 
     fn gpu_family(&self) -> MetalGpuFamily {
-        if self.device.supportsFamily(MTLGPUFamily::Apple9) {
-            MetalGpuFamily::Apple9
-        } else if self.device.supportsFamily(MTLGPUFamily::Apple8) {
-            MetalGpuFamily::Apple8
-        } else if self.device.supportsFamily(MTLGPUFamily::Apple7) {
-            MetalGpuFamily::Apple7
-        } else if self.device.supportsFamily(MTLGPUFamily::Apple6) {
-            MetalGpuFamily::Apple6
-        } else if self.device.supportsFamily(MTLGPUFamily::Apple5) {
-            MetalGpuFamily::Apple5
-        } else if self.device.supportsFamily(MTLGPUFamily::Apple4) {
-            MetalGpuFamily::Apple4
-        } else if self.device.supportsFamily(MTLGPUFamily::Apple3) {
-            MetalGpuFamily::Apple3
-        } else if self.device.supportsFamily(MTLGPUFamily::Apple2) {
-            MetalGpuFamily::Apple2
-        } else if self.device.supportsFamily(MTLGPUFamily::Apple1) {
-            MetalGpuFamily::Apple1
-        } else if self.device.supportsFamily(MTLGPUFamily::Mac2) {
-            MetalGpuFamily::Mac2
-        } else {
-            MetalGpuFamily::Mac1
-        }
+        select_gpu_family(cfg!(target_os = "macos"), |family| {
+            self.device.supportsFamily(family)
+        })
+    }
+
+    fn is_apple_gpu(&self) -> bool {
+        supports_apple_gpu_family(|family| self.device.supportsFamily(family))
     }
 
     /// Returns the IORegistry ID for this adapter's Metal device.
@@ -648,7 +643,7 @@ impl MetalAdapter {
         let (is_intel, is_amd) = crate::shader_workarounds::metal_vendor_flags(&self.name);
         let shader_workarounds = crate::HalShaderWorkarounds::for_metal(
             cfg!(target_os = "macos"),
-            self.gpu_family().is_apple(),
+            self.is_apple_gpu(),
             is_intel,
             os_at_least_26_6_1,
             is_amd,
@@ -868,6 +863,64 @@ pub use texture::{MetalSampler, MetalTexture};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_gpu_family_matches_dawn_order() {
+        use MTLGPUFamily as Family;
+
+        let a15_families = [
+            Family::Apple1,
+            Family::Apple2,
+            Family::Apple3,
+            Family::Apple4,
+            Family::Apple5,
+            Family::Apple6,
+            Family::Apple7,
+            Family::Apple8,
+        ];
+        let apple_silicon_mac = |family| family == Family::Mac2 || a15_families.contains(&family);
+        assert_eq!(
+            select_gpu_family(true, apple_silicon_mac),
+            MetalGpuFamily::Mac2
+        );
+        assert_eq!(
+            select_gpu_family(true, |family| family == Family::Mac2),
+            MetalGpuFamily::Mac2,
+        );
+        assert_eq!(
+            select_gpu_family(false, |family| {
+                assert_ne!(family, Family::Mac2);
+                a15_families.contains(&family)
+            }),
+            MetalGpuFamily::Apple8,
+        );
+        assert_eq!(select_gpu_family(true, |_| false), MetalGpuFamily::Mac1);
+        assert_eq!(select_gpu_family(false, |_| false), MetalGpuFamily::Mac1);
+    }
+
+    #[test]
+    fn supports_apple_gpu_family_detects_each_apple_family() {
+        use MTLGPUFamily as Family;
+
+        for apple_family in [
+            Family::Apple1,
+            Family::Apple2,
+            Family::Apple3,
+            Family::Apple4,
+            Family::Apple5,
+            Family::Apple6,
+            Family::Apple7,
+            Family::Apple8,
+            Family::Apple9,
+        ] {
+            assert!(supports_apple_gpu_family(|family| family == apple_family));
+        }
+        assert!(supports_apple_gpu_family(|family| {
+            matches!(family, Family::Mac2 | Family::Apple8)
+        }));
+        assert!(!supports_apple_gpu_family(|family| family == Family::Mac2));
+        assert!(!supports_apple_gpu_family(|_| false));
+    }
 
     #[test]
     fn checked_buffer_length_enforces_the_device_limit() {
@@ -1227,6 +1280,12 @@ mod tests {
         // Block 94 S2: Metal now executes SetImmediates, so it advertises
         // Dawn's base-tier maxImmediateSize like Noop.
         assert_eq!(limits.max_immediate_size, 64);
+        if cfg!(target_os = "macos") && adapter.name().starts_with("Apple M") {
+            assert_eq!(limits.max_color_attachment_bytes_per_sample, 128);
+            assert_eq!(limits.max_inter_stage_shader_variables, 31);
+            assert_eq!(limits.min_uniform_buffer_offset_alignment, 256);
+            assert_eq!(limits.min_storage_buffer_offset_alignment, 256);
+        }
     }
 
     #[test]

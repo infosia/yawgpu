@@ -578,6 +578,12 @@ defined when a real backend implementation lands.
 - **T10** `yawgpuDeviceCreateSubpassPassLayout` builds the layout (Vulkan
   caches a compatible `VkRenderPass`); invalid shape (input source out of range,
   subpass/attachment counts beyond `TiledCapabilities`) ⇒ error. ☐ (UT)
+- **T10a** the summed byte cost of **all** pass-level color attachments
+  (slot order, the render-pass alignment rule) greater than the device's
+  `maxColorAttachmentBytesPerSample` ⇒ error "subpass pass layout color
+  attachment bytes per sample exceed the device limit". The total is per pass,
+  not per subpass, because Metal binds every attachment of the pass at once.
+  Same rule on every backend (Block 179 R3). ☑ (UT + FFI)
 
 ### Multi-subpass render pass (P14.4b)
 

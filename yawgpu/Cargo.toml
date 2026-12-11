@@ -616,3 +616,8 @@ required-features = ["vulkan"]
 name = "tiled_subpass_ffi"
 path = "tests/tiled_subpass_ffi.rs"
 required-features = ["tiled"]
+
+[[test]]
+name = "tiled_color_attachment_bytes"
+path = "tests/tiled_color_attachment_bytes.rs"
+required-features = ["tiled"]

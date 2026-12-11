@@ -951,7 +951,27 @@ pub(crate) fn validate_subpass_pass_layout_descriptor(
         return Some(error.clone());
     }
     let caps = tiled_capabilities_for_device(device);
-    validate_subpass_pass_layout_descriptor_with_caps(descriptor, caps)
+    validate_subpass_pass_layout_descriptor_with_caps(descriptor, caps).or_else(|| {
+        validate_subpass_pass_layout_color_bytes(
+            &descriptor.color_attachments,
+            device.limits().max_color_attachment_bytes_per_sample,
+        )
+    })
+}
+
+fn validate_subpass_pass_layout_color_bytes(
+    color_attachments: &[AttachmentLayout],
+    limit: u32,
+) -> Option<String> {
+    let formats = color_attachments.iter().map(|attachment| attachment.format);
+    match crate::render_pipeline::color_attachment_bytes_per_sample(formats) {
+        None => Some("subpass pass layout color attachment byte count overflows".to_owned()),
+        Some(bytes) if bytes > limit => Some(
+            "subpass pass layout color attachment bytes per sample exceed the device limit"
+                .to_owned(),
+        ),
+        Some(_) => None,
+    }
 }
 
 /// Returns the tiled capabilities used for validation on this device.
@@ -1357,8 +1377,8 @@ impl Device {
 mod tests {
     use super::*;
     use crate::test_helpers::{
-        noop_adapter, noop_device, noop_render_pass_descriptor, render_pipeline_descriptor,
-        render_shader_module, rgba8_unorm, texture_descriptor_4x4,
+        noop_adapter, noop_device, noop_device_with_limits, noop_render_pass_descriptor,
+        render_pipeline_descriptor, render_shader_module, rgba8_unorm, texture_descriptor_4x4,
     };
     use crate::*;
 
@@ -1929,6 +1949,73 @@ mod tests {
                 caps(),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn subpass_pass_layout_enforces_color_bytes_across_subpasses() {
+        let rgba8 = attachment_layout();
+        let rgba16 = AttachmentLayout {
+            format: TextureFormat::from_raw(TextureFormat::RGBA16_FLOAT),
+            ..rgba8
+        };
+        let mut descriptor = valid_two_subpass_deferred_layout();
+        descriptor.color_attachments = vec![rgba8, rgba16, rgba16, rgba16, rgba8];
+        descriptor.subpasses[0].color_attachment_indices = vec![0, 1];
+        descriptor.subpasses[1].color_attachment_indices = vec![2, 3, 4];
+
+        let device = noop_device();
+        assert_eq!(device.limits().max_color_attachment_bytes_per_sample, 32);
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor(&device, &descriptor).as_deref(),
+            Some("subpass pass layout color attachment bytes per sample exceed the device limit"),
+        );
+
+        let device = noop_device_with_limits(Limits {
+            max_color_attachment_bytes_per_sample: 40,
+            ..Limits::DEFAULT
+        });
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor(&device, &descriptor),
+            None
+        );
+    }
+
+    #[test]
+    fn subpass_pass_layout_color_bytes_align_attachments_in_slot_order() {
+        let mut attachments = [
+            AttachmentLayout {
+                format: TextureFormat::from_raw(TextureFormat::R8_UNORM),
+                sample_count: 1,
+            },
+            AttachmentLayout {
+                format: TextureFormat::from_raw(TextureFormat::RGBA16_FLOAT),
+                sample_count: 1,
+            },
+        ];
+        assert_eq!(
+            validate_subpass_pass_layout_color_bytes(&attachments, 9).as_deref(),
+            Some("subpass pass layout color attachment bytes per sample exceed the device limit"),
+        );
+        attachments.reverse();
+        assert_eq!(
+            validate_subpass_pass_layout_color_bytes(&attachments, 9),
+            None
+        );
+    }
+
+    #[test]
+    fn subpass_pass_layout_accepts_empty_color_table() {
+        let mut descriptor = valid_two_subpass_deferred_layout();
+        descriptor.color_attachments.clear();
+        descriptor.subpasses.truncate(1);
+        descriptor.subpasses[0].color_attachment_indices.clear();
+        descriptor.dependencies.clear();
+
+        assert_eq!(validate_subpass_pass_layout_color_bytes(&[], 0), None);
+        assert_eq!(
+            validate_subpass_pass_layout_descriptor(&noop_device(), &descriptor),
+            None,
         );
     }
 
