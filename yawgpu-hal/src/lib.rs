@@ -2569,19 +2569,17 @@ mod tests {
     }
 
     #[test]
-    fn hal_adapter_limits_noop_reports_max_immediate_size_64_else_default() {
+    fn hal_adapter_limits_noop_reports_color_bytes_and_immediate_size_overrides() {
         let adapter = HalInstance::new_noop()
             .enumerate_adapters()
             .into_iter()
             .next()
             .expect("noop adapter");
 
-        // Block 94 S1: Noop is the first backend to flip `max_immediate_size`
-        // to Dawn's `kMaxImmediateDataBytes` (64); every other limit stays at
-        // the shared `HalLimits::DEFAULT` floor.
         assert_eq!(
             adapter.limits(),
             HalLimits {
+                max_color_attachment_bytes_per_sample: 256,
                 max_immediate_size: 64,
                 ..HalLimits::DEFAULT
             }

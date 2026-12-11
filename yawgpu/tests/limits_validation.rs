@@ -27,6 +27,7 @@ fn no_required_limits_success_reports_defaults() {
         assert_eq!(limits.maxUniformBufferBindingSize, 65_536);
         assert_eq!(limits.maxInterStageShaderVariables, 16);
         assert_eq!(limits.maxColorAttachments, 8);
+        assert_eq!(limits.maxColorAttachmentBytesPerSample, 32);
         assert_eq!(limits.maxComputeInvocationsPerWorkgroup, 256);
         assert_eq!(limits.maxComputeWorkgroupSizeX, 256);
         assert_eq!(limits.maxComputeWorkgroupSizeY, 256);
@@ -45,7 +46,7 @@ fn required_limits_all_defaults_success_reports_defaults() {
     let test = AdapterFixture::new();
 
     unsafe {
-        let required = get_adapter_limits(test.adapter());
+        let required = yawgpu::conv::map_limits_to_native(yawgpu_core::Limits::DEFAULT);
         let result = request_device(test.instance(), test.adapter(), Some(&required));
         assert_eq!(result.status, native::WGPURequestDeviceStatus_Success);
         assert!(!result.device.is_null());
@@ -56,8 +57,52 @@ fn required_limits_all_defaults_success_reports_defaults() {
         assert_eq!(limits.maxBindGroups, 4);
         assert_eq!(limits.maxTextureDimension2D, 8192);
         assert_eq!(limits.maxColorAttachments, 8);
+        assert_eq!(limits.maxColorAttachmentBytesPerSample, 32);
 
         yawgpu::wgpuDeviceRelease(result.device);
+    }
+}
+
+#[test]
+fn color_attachment_byte_limits_above_default_succeed_up_to_adapter_limit() {
+    for requested in [40, 256] {
+        let test = AdapterFixture::new();
+        unsafe {
+            let supported = get_adapter_limits(test.adapter());
+            assert_eq!(supported.maxColorAttachmentBytesPerSample, 256);
+
+            let mut required = undefined_limits();
+            required.maxColorAttachmentBytesPerSample = requested;
+            let result = request_device(test.instance(), test.adapter(), Some(&required));
+            assert_eq!(
+                result.status,
+                native::WGPURequestDeviceStatus_Success,
+                "request for {requested} bytes failed: {}",
+                result.message,
+            );
+            assert!(!result.device.is_null());
+            assert!(result.message.is_empty());
+
+            let limits = get_device_limits(result.device);
+            assert_eq!(limits.maxColorAttachmentBytesPerSample, requested);
+
+            yawgpu::wgpuDeviceRelease(result.device);
+        }
+    }
+}
+
+#[test]
+fn color_attachment_byte_limit_above_adapter_limit_fails() {
+    let test = AdapterFixture::new();
+    unsafe {
+        let mut required = undefined_limits();
+        required.maxColorAttachmentBytesPerSample = 257;
+        let result = request_device(test.instance(), test.adapter(), Some(&required));
+        assert_eq!(result.status, native::WGPURequestDeviceStatus_Error);
+        assert!(result.device.is_null());
+        assert!(result
+            .message
+            .contains("max_color_attachment_bytes_per_sample=257 exceeds supported 256"));
     }
 }
 

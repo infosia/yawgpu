@@ -55,19 +55,18 @@ impl NoopAdapter {
 
     /// Returns the backend-reported supported limits.
     ///
-    /// `max_immediate_size` is `64` (Dawn's `kMaxImmediateDataBytes`,
-    /// `dawn/common/Constants.h:58`) starting Block 94 slice S1: the Noop
-    /// backend "executes" `SetImmediates` trivially (it records and no-ops),
-    /// so it clears the "advertise only what compiles AND executes" bar
-    /// first. Metal/Vulkan/GLES stay at the `HalLimits::DEFAULT` floor of
-    /// `0` until their own delivery slices (S2/S3; GLES stays `0`
-    /// permanently, see `specs/blocks/67-gles-backend.md`).
+    /// `max_color_attachment_bytes_per_sample` is 32 times `max_color_attachments`
+    /// (256), and `max_immediate_size` is 64. All other limits use
+    /// [`HalLimits::DEFAULT`].
     #[must_use]
     pub(crate) fn limits(&self) -> HalLimits {
-        HalLimits {
+        let mut limits = HalLimits {
             max_immediate_size: 64,
             ..HalLimits::DEFAULT
-        }
+        };
+        limits.max_color_attachment_bytes_per_sample =
+            32_u32.saturating_mul(limits.max_color_attachments);
+        limits
     }
 
     /// Returns true when WebGPU texture format tier 1 is supported.

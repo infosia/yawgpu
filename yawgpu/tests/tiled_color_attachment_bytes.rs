@@ -28,7 +28,7 @@ fn subpass_pass_layout_and_render_pass_accept_at_default_color_byte_limit() {
             yawgpu::wgpuAdapterGetLimits(test.adapter(), &mut limits),
             native::WGPUStatus_Success,
         );
-        assert_eq!(limits.maxColorAttachmentBytesPerSample, 32);
+        assert_eq!(limits.maxColorAttachmentBytesPerSample, 256);
         assert_eq!(
             yawgpu::wgpuDeviceGetLimits(test.device(), &mut limits),
             native::WGPUStatus_Success,
@@ -64,6 +64,25 @@ fn subpass_pass_layout_and_render_pass_reject_above_default_color_byte_limit() {
         test.errors()[0].message,
         "render pass color attachment bytes per sample exceed the device limit",
     );
+}
+
+#[test]
+fn subpass_pass_layout_and_render_pass_accept_at_requested_color_byte_limit() {
+    let mut required = yawgpu::conv::map_limits_to_native(yawgpu_core::Limits::DEFAULT);
+    required.maxColorAttachmentBytesPerSample = 40;
+    let test = ValidationTest::with_limits(required);
+
+    test.expect_no_validation_error(|| unsafe {
+        let mut limits = std::mem::zeroed::<native::WGPULimits>();
+        assert_eq!(
+            yawgpu::wgpuDeviceGetLimits(test.device(), &mut limits),
+            native::WGPUStatus_Success,
+        );
+        assert_eq!(limits.maxColorAttachmentBytesPerSample, 40);
+
+        create_and_release_layout(test.device(), &FORMATS);
+        encode_render_pass(test.device(), &FORMATS);
+    });
 }
 
 unsafe fn create_and_release_layout(

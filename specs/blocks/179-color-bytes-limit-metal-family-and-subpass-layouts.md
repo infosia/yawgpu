@@ -95,14 +95,12 @@ and GLES limits.
   - an empty color table passes;
   - the error text is exact.
 - **FFI integration (Noop, `yawgpu/tests/tiled_color_attachment_bytes.rs`, `tiled` feature).**
-  The Noop adapter reports the default limits (32), as Dawn's Null backend does, so a Noop device
-  cannot request 40. The test uses the default limit:
-  - a 32-byte set (`rgba8unorm` + `rgba16float` × 3) is accepted by the layout and by a render
-    pass;
-  - the 40-byte five-attachment set is rejected by both paths, each with its own message.
-
-  The accept case at 40 is covered by the core unit test (`noop_device_with_limits`) and, on real
-  hardware, by the M2 adapter limit of 128.
+  The Noop adapter limit is defined in Block 180 (256). The test checks:
+  - on a default device (32), a 32-byte set (`rgba8unorm` + `rgba16float` × 3) is accepted by the
+    layout and by a render pass;
+  - on a default device, the 40-byte five-attachment set is rejected by both paths, each with its
+    own message;
+  - on a device that requests 40, the same 40-byte set is accepted by both paths.
 
 ## Known limits
 
