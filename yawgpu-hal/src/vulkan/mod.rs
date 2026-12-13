@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 
+/// Optional Vulkan validation logging and its callback lifetime support.
+mod validation_log;
+
 use crate::{
     HalAddressMode, HalBlendFactor, HalBlendOperation, HalBoundBuffer, HalBoundIndexBuffer,
     HalBoundSampler, HalBoundTexture, HalBuffer, HalBufferBindingKind, HalBufferClear,
@@ -72,32 +75,78 @@ pub struct VulkanInstance {
 impl VulkanInstance {
     /// Creates a new instance.
     pub fn new() -> Result<Self, HalError> {
+        let path = validation_log::path_from_env(std::env::var_os("YAWGPU_VULKAN_VALIDATION_LOG"));
+        Self::new_with_validation_log(path.as_deref())
+    }
+
+    /// Creates an instance with an explicit optional log path, without reading the environment.
+    pub(crate) fn new_with_validation_log(
+        path: Option<&std::path::Path>,
+    ) -> Result<Self, HalError> {
         let entry = shared_entry()?;
-        let available_extensions =
-            unsafe { entry.enumerate_instance_extension_properties(None) }
-                .map_err(|_| HalError::BackendUnavailable { backend: BACKEND })?;
+        // SAFETY: The shared entry is loaded; no layer-name pointer is supplied.
+        let available_extensions = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .map_err(|_| {
+            if path.is_some() {
+                validation_log::unavailable()
+            } else {
+                HalError::BackendUnavailable { backend: BACKEND }
+            }
+        })?;
         let available_extension_names = available_extensions
             .iter()
             .filter_map(|extension| extension.extension_name_as_c_str().ok())
             .collect::<Vec<_>>();
-        let Some((extension_names, flags)) = instance_extension_config(&available_extension_names)
+        if path.is_some() {
+            validation_log::CallbackState::check_availability(entry, &available_extension_names)?;
+        }
+        let Some((extension_names, flags)) =
+            instance_extension_config(&available_extension_names, path.is_some())
         else {
             return Err(HalError::BackendUnavailable { backend: BACKEND });
         };
+        let validation_log = path.map(validation_log::CallbackState::open).transpose()?;
+        let layer_names = [validation_log::LAYER_NAME.as_ptr()];
+        let mut messenger_info = validation_log.as_ref().map(|state| state.create_info());
         let app_info = vk::ApplicationInfo::default()
             .application_name(c"yawgpu")
             .engine_name(c"yawgpu")
             .api_version(YAWGPU_VULKAN_API_VERSION);
-        let create_info = vk::InstanceCreateInfo::default()
+        let mut create_info = vk::InstanceCreateInfo::default()
             .application_info(&app_info)
             .flags(flags)
             .enabled_extension_names(&extension_names);
+        if let Some(info) = messenger_info.as_mut() {
+            create_info = create_info
+                .enabled_layer_names(&layer_names)
+                .push_next(info);
+        }
+        // SAFETY: All create-info pointers and the raw-owned callback state remain
+        // live. On failure, the owner drops only after create_instance returns.
         let instance = unsafe { entry.create_instance(&create_info, None) }
             .map_err(|_| HalError::DeviceCreationFailed { backend: BACKEND })?;
+        let validation_messenger = if let Some(info) = messenger_info.as_ref() {
+            let loader = ash::ext::debug_utils::Instance::new(entry, &instance);
+            // SAFETY: Debug utils is enabled. The raw-owned callback state survives
+            // owner moves and remains live through messenger and instance destruction.
+            match unsafe { loader.create_debug_utils_messenger(info, None) } {
+                Ok(messenger) => Some((loader, messenger)),
+                Err(_) => {
+                    // SAFETY: No child objects exist; the raw-owned callback state
+                    // is still live and its owner drops only after this call returns.
+                    unsafe { instance.destroy_instance(None) };
+                    return Err(HalError::BackendUnavailable { backend: BACKEND });
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             inner: Arc::new(VulkanInstanceInner {
                 _entry: entry,
                 instance,
+                validation_messenger,
+                _validation_log: validation_log,
             }),
         })
     }
@@ -202,8 +251,10 @@ impl VulkanInstance {
     }
 }
 
+/// Builds the default platform extensions plus exactly one opt-in debug-utils entry.
 fn instance_extension_config(
     available_extensions: &[&CStr],
+    validation_enabled: bool,
 ) -> Option<(Vec<*const c_char>, vk::InstanceCreateFlags)> {
     if !has_instance_extension(available_extensions, vk::KHR_SURFACE_NAME) {
         return None;
@@ -228,6 +279,10 @@ fn instance_extension_config(
         vk::InstanceCreateFlags::default()
     };
 
+    if validation_enabled {
+        extension_names.push(ash::ext::debug_utils::NAME.as_ptr());
+    }
+
     Some((extension_names, flags))
 }
 
@@ -250,6 +305,10 @@ fn is_supported_adapter(api_version: u32, features: &vk::PhysicalDeviceFeatures)
 struct VulkanInstanceInner {
     _entry: &'static ash::Entry,
     instance: ash::Instance,
+    /// Loader and messenger explicitly destroyed before the instance.
+    validation_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// Raw-owned callback state freed after the Drop body destroys the instance.
+    _validation_log: Option<validation_log::CallbackStateOwner>,
 }
 
 impl fmt::Debug for VulkanInstanceInner {
@@ -262,7 +321,14 @@ impl fmt::Debug for VulkanInstanceInner {
 
 impl Drop for VulkanInstanceInner {
     fn drop(&mut self) {
+        // SAFETY: Arc ownership keeps the instance alive for all children. The
+        // messenger belongs to this instance. The callback pointer retains its
+        // Box::into_raw provenance across owner moves, and its owner is dropped
+        // with the fields only after both destruction calls return.
         unsafe {
+            if let Some((loader, messenger)) = self.validation_messenger.take() {
+                loader.destroy_debug_utils_messenger(messenger, None);
+            }
             self.instance.destroy_instance(None);
         }
     }
@@ -3948,17 +4014,20 @@ diagnostic(off, derivative_uniformity);
 
     #[test]
     fn vulkan_instance_extension_config_requires_khr_surface() {
-        assert!(instance_extension_config(&[vk::KHR_WIN32_SURFACE_NAME]).is_none());
+        assert!(instance_extension_config(&[vk::KHR_WIN32_SURFACE_NAME], false).is_none());
     }
 
     #[test]
     fn vulkan_instance_extension_config_enables_available_optional_extensions() {
-        let (extension_names, flags) = instance_extension_config(&[
-            vk::KHR_SURFACE_NAME,
-            vk::EXT_METAL_SURFACE_NAME,
-            vk::KHR_WIN32_SURFACE_NAME,
-            vk::KHR_PORTABILITY_ENUMERATION_NAME,
-        ])
+        let (extension_names, flags) = instance_extension_config(
+            &[
+                vk::KHR_SURFACE_NAME,
+                vk::EXT_METAL_SURFACE_NAME,
+                vk::KHR_WIN32_SURFACE_NAME,
+                vk::KHR_PORTABILITY_ENUMERATION_NAME,
+            ],
+            false,
+        )
         .expect("KHR_surface should allow instance extension configuration");
 
         let extension_names = extension_names_from_pointers(&extension_names);
@@ -3977,7 +4046,7 @@ diagnostic(off, derivative_uniformity);
     #[test]
     fn vulkan_instance_extension_config_skips_absent_optional_extensions() {
         let (extension_names, flags) =
-            instance_extension_config(&[vk::KHR_SURFACE_NAME, vk::KHR_WIN32_SURFACE_NAME])
+            instance_extension_config(&[vk::KHR_SURFACE_NAME, vk::KHR_WIN32_SURFACE_NAME], false)
                 .expect("KHR_surface should allow instance extension configuration");
 
         let extension_names = extension_names_from_pointers(&extension_names);

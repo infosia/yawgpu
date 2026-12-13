@@ -383,6 +383,11 @@ path = "tests/e2e_vulkan_adapter_info.rs"
 required-features = ["vulkan"]
 
 [[test]]
+name = "e2e_vulkan_validation_log"
+path = "tests/e2e_vulkan_validation_log.rs"
+required-features = ["vulkan"]
+
+[[test]]
 name = "e2e_vulkan_basic"
 path = "tests/e2e_vulkan_basic.rs"
 required-features = ["vulkan"]

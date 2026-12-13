@@ -234,3 +234,35 @@ which a unit test asserts. Vulkan and GLES define zero counts as no-ops and are 
   aborted with the report's assertion.
 - `yawgpu-hal --features metal --lib` 224 passed; `e2e_metal_draw` 3/3; Noop workspace
   suite green; clippy and fmt clean.
+
+## 2026-12-13 — no way to capture Vulkan validation messages per process (Block 181)
+
+**Reported by:** subscript-render, against `e542064`, `vulkan,tiled` library, Windows 11 +
+RTX 5060 Ti (driver 621.24) + Vulkan SDK 1.3.296.0.
+
+**Symptom.** yawgpu enabled no layer and no debug-utils messenger. With
+`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` the layer loaded, but on Windows its
+messages reached no readable output. The layer's own `VK_KHRONOS_VALIDATION_LOG_FILENAME`
+truncates the file in every process and prints a notice line on stdout. That notice broke
+the requester's golden-stdout comparison of ship-tier child processes. So its Vulkan
+fixtures could not run with validation, while Metal ran with `MTL_DEBUG_LAYER=1`.
+
+**Root cause.** Not a defect: a missing feature. `VulkanInstance::new` had no opt-in
+validation path.
+
+**Fix.** Block 181 (`specs/blocks/181-vulkan-validation-log.md`):
+`YAWGPU_VULKAN_VALIDATION_LOG=<file>` enables the layer and `VK_EXT_debug_utils`, and
+installs a messenger (also chained into `vkCreateInstance`). The messenger appends each
+warning or error as one `<SEVERITY> <id>: <message>` line, under a process-wide lock, and
+prints nothing. If the layer is missing, it prints one stderr line, fails instance
+creation, and creates no file. With the variable unset, nothing changes.
+
+**Verification.** The request's acceptance criteria 1–7 hold on the reporting machine's
+configuration (Windows 11, RTX 5060 Ti, Vulkan SDK 1.3.296):
+- `e2e_vulkan_validation_log` (criteria 2–5) passes.
+- The HAL ignored test that logs `VUID-vkCmdDraw-` for a draw with no bound pipeline
+  (criterion 6) passes.
+- All 192 `e2e_vulkan_*` pass with the variable unset, and with it set to one shared
+  log, which stays empty.
+- `VK_LOADER_DEBUG=layer` shows no Khronos layer without the variable (criterion 1).
+- clippy and fmt are clean (criterion 7).

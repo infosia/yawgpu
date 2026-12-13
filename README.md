@@ -91,6 +91,18 @@ yawgpu is a small Cargo workspace of layered crates:
 
 Direct3D is intentionally out of scope.
 
+Vulkan validation log: set `YAWGPU_VULKAN_VALIDATION_LOG=<file>` to enable
+`VK_LAYER_KHRONOS_validation` (from the Vulkan SDK) for every Vulkan instance.
+Each warning or error is appended to that file as one line,
+`<ERROR|WARNING> <message id>: <message>`. Nothing is printed, and the file is
+never truncated, so several processes can share one log. The file exists after
+any run in which the layer loaded, and it is empty when there was no message.
+Other layer settings in the environment, such as
+`VK_KHRONOS_VALIDATION_ENABLES`, still apply. If the layer is not installed,
+Vulkan instance creation fails with
+`yawgpu: VK_LAYER_KHRONOS_validation is not available` on stderr, and no file
+is created.
+
 OpenGL ES platform notes:
 
 - **Windows** — ANGLE by default. yawgpu does not bundle ANGLE: place an
