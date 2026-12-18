@@ -258,6 +258,11 @@ path = "tests/e2e_metal_math_mode.rs"
 required-features = ["metal"]
 
 [[test]]
+name = "e2e_metal_msl_identifiers"
+path = "tests/e2e_metal_msl_identifiers.rs"
+required-features = ["metal"]
+
+[[test]]
 name = "e2e_metal_oom"
 path = "tests/e2e_metal_oom.rs"
 required-features = ["metal"]

@@ -3178,20 +3178,28 @@ fn fs() -> @location(0) vec4<f32> {
             )
             .unwrap();
 
-        assert!(
-            generated
-                .source
-                .contains("tint_input_attachment_1 [[color(1)]]"),
-            "MSL:\n{}",
-            generated.source
-        );
-        assert!(
-            !generated
-                .source
-                .contains("tint_input_attachment_1 [[color(0)]]"),
-            "MSL:\n{}",
-            generated.source
-        );
+        let source = &generated.source;
+        let parameters = source
+            .lines()
+            .find_map(|line| line.strip_prefix("fragment "))
+            .and_then(|signature| signature.split_once('('))
+            .and_then(|(_, signature)| signature.split_once(") {"))
+            .map(|(parameters, _)| parameters)
+            .unwrap_or_else(|| panic!("missing fragment parameters in MSL:\n{source}"));
+        let stage_in_type = parameters
+            .split(',')
+            .find_map(|parameter| {
+                let (declaration, _) = parameter.split_once("[[stage_in]]")?;
+                declaration.split_whitespace().next()
+            })
+            .unwrap_or_else(|| panic!("missing fragment stage_in parameter in MSL:\n{source}"));
+        let stage_in_members = source
+            .split_once(&format!("\nstruct {stage_in_type} {{"))
+            .and_then(|(_, definition)| definition.split_once("};"))
+            .map(|(members, _)| members)
+            .unwrap_or_else(|| panic!("missing definition of {stage_in_type} in MSL:\n{source}"));
+        assert!(stage_in_members.contains("[[color(1)]]"), "MSL:\n{source}");
+        assert!(!stage_in_members.contains("[[color(0)]]"), "MSL:\n{source}");
 
         let err = module
             .generate_render_fragment_msl(
@@ -3511,7 +3519,14 @@ fn cs() {
         assert_eq!(generated.immediate_block_size, 16);
         let slot = generated.immediate_slot.expect("immediate slot");
         assert_ne!(slot, 3);
-        assert!(generated.source.contains("tint_storage_buffer_sizes"));
+        let sizes = crate::test_helpers::msl_struct_member(
+            &generated.source,
+            "/* 0x0004 */ array<uint, 1> ",
+        )
+        .expect("immediate buffer size member");
+        assert!(generated
+            .source
+            .contains(&format!(".{sizes}[0u] - 0u) / 4u")));
         assert!(generated.source.contains(&format!("[[buffer({slot})]]")));
     }
 

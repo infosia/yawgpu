@@ -4,6 +4,21 @@ use std::sync::Arc;
 
 use crate::*;
 
+/// Finds the emitted member name from a struct field's offset and type.
+pub(crate) fn msl_struct_member<'a>(source: &'a str, declaration_prefix: &str) -> Option<&'a str> {
+    source.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix(declaration_prefix)?
+            .strip_suffix(';')
+    })
+}
+
+/// Checks that division reads the non-constant zero at immediate offset zero.
+pub(crate) fn msl_division_reads_immediate_zero(source: &str) -> bool {
+    msl_struct_member(source, "/* 0x0000 */ uint ")
+        .is_some_and(|zero| source.contains(&format!(").{zero}) / ")))
+}
+
 /// Returns noop adapter.
 pub(crate) fn noop_adapter() -> Adapter {
     Instance::new_noop()

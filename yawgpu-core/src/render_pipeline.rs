@@ -6616,7 +6616,7 @@ fn fs() -> @builtin(frag_depth) f32 {
                 } if vertex_buffer_size_bindings.is_empty()
                     && fragment_buffer_size_bindings.is_empty()
                     && [&vertex, &fragment].iter().all(|source|
-                        source.contains("tint_non_constant_zero") == enabled)
+                        msl_division_reads_immediate_zero(source) == enabled)
                     && [vertex_immediates, fragment_immediates].iter().all(|block|
                         block.is_some() == enabled && block.is_none_or(|block|
                             block.user_size == 0 && block.block_size > 0

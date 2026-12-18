@@ -2385,6 +2385,8 @@ bool yawgpu_tint_generate_msl(const YawgpuTintProgram* program,
             workarounds->replace_workgroup_bool_with_u32;
         options.workarounds.scalarize_max_min_clamp = workarounds->scalarize_max_min_clamp;
         options.remapped_entry_point_name = remapped_entry_point;
+        // Match Dawn: WGSL names can hide Metal functions such as level().
+        options.strip_all_names = true;
         options.disable_robustness = disable_robustness;
         options.workarounds.fix_u32_div_mod = workarounds->fix_u32_div_mod;
         options.extensions.disable_demote_to_helper = workarounds->disable_demote_to_helper;

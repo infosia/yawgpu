@@ -3050,6 +3050,117 @@ pub use stub::initialize;
 #[cfg(all(test, have_tint))]
 mod tests {
     #[test]
+    fn msl_strips_sample_argument_names() {
+        // The pinned Tint lowers base-clamp sampling to an explicit level(0)
+        // and depth comparison to the sample_compare member function.
+        let cases = [
+            (
+                "level",
+                "level",
+                "texture_2d<f32>",
+                "sampler",
+                "vec4f",
+                "log2(max(1.0, uv.x * 1024.0))",
+                "textureSampleLevel(colorMap, barkSampler, uv, level)",
+            ),
+            (
+                "bias",
+                "bias",
+                "texture_2d<f32>",
+                "sampler",
+                "vec4f",
+                "uv.x * 2.0",
+                "textureSampleBias(colorMap, barkSampler, uv, bias)",
+            ),
+            (
+                "gradient2d",
+                "gradient2d",
+                "texture_2d<f32>",
+                "sampler",
+                "vec4f",
+                "dpdx(uv)",
+                "textureSampleGrad(colorMap, barkSampler, uv, gradient2d, dpdy(uv))",
+            ),
+            (
+                "gradient3d",
+                "gradient3d",
+                "texture_3d<f32>",
+                "sampler",
+                "vec4f",
+                "dpdx(vec3f(uv, 1.0))",
+                "textureSampleGrad(colorMap, barkSampler, vec3f(uv, 1.0), gradient3d, dpdy(vec3f(uv, 1.0)))",
+            ),
+            (
+                "gradientcube",
+                "gradientcube",
+                "texture_cube<f32>",
+                "sampler",
+                "vec4f",
+                "dpdx(vec3f(uv, 1.0))",
+                "textureSampleGrad(colorMap, barkSampler, vec3f(uv, 1.0), gradientcube, dpdy(vec3f(uv, 1.0)))",
+            ),
+            (
+                "min_lod_clamp",
+                "level",
+                "texture_2d<f32>",
+                "sampler",
+                "vec4f",
+                "uv * 2.0",
+                "textureSampleBaseClampToEdge(colorMap, barkSampler, min_lod_clamp)",
+            ),
+            (
+                "compare",
+                "sample_compare",
+                "texture_depth_2d",
+                "sampler_comparison",
+                "f32",
+                "uv.x * 2.0",
+                "textureSampleCompare(colorMap, barkSampler, uv, compare)",
+            ),
+        ];
+        for (name, metal_builtin, texture, sampler, result, value, sample) in cases {
+            let wgsl = format!(
+                r#"
+@group(0) @binding(0) var colorMap: {texture};
+@group(0) @binding(1) var barkSampler: {sampler};
+@fragment
+fn main(@location(0) uv: vec2f) -> @location(0) {result} {{
+    let {name} = {value};
+    return {sample};
+}}
+"#
+            );
+            let program = Program::parse(
+                &wgsl,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+            )
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+            let msl = generate_with_budget(&program, "main", 0)
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(msl.entry_point, "tint_main");
+            assert!(msl.source.contains(" tint_main("), "{}", msl.source);
+
+            let is_separator = |c: char| !(c.is_ascii_alphanumeric() || c == '_');
+            let mut found_builtin = false;
+            for token in msl.source.split_inclusive(is_separator) {
+                let identifier = token.trim_end_matches(is_separator);
+                let is_builtin = identifier == metal_builtin && token.ends_with('(');
+                assert!(identifier != name || is_builtin, "{name}:\n{}", msl.source);
+                found_builtin |= is_builtin;
+            }
+            assert!(found_builtin, "{metal_builtin}:\n{}", msl.source);
+        }
+    }
+
+    #[test]
     fn initialize_supports_concurrent_parsers() {
         let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
@@ -3105,6 +3216,20 @@ fn cs(@builtin(local_invocation_index) index: u32) {
                 flags,
             )
             .unwrap()
+    }
+
+    fn msl_struct_member<'a>(source: &'a str, declaration_prefix: &str) -> Option<&'a str> {
+        source.lines().find_map(|line| {
+            line.trim_start()
+                .strip_prefix(declaration_prefix)?
+                .strip_suffix(';')
+        })
+    }
+
+    fn msl_division_reads_immediate_zero(source: &str) -> bool {
+        // These shaders reserve the first immediate word for the non-constant zero.
+        msl_struct_member(source, "/* 0x0000 */ uint ")
+            .is_some_and(|zero| source.contains(&format!(").{zero}) / ")))
     }
 
     fn workaround_spirv(program: &Program, flags: SpirvWorkarounds) -> Vec<u32> {
@@ -3845,13 +3970,17 @@ fn cs(@builtin(local_invocation_index) i: u32) {
             },
         );
         assert_ne!(emulated.source, native.source);
+        // Emulation clears a thread-local flag and tests it before discarding.
         assert!(
-            emulated.source.contains("continue_execution"),
+            emulated.source.contains("thread bool* ")
+                && emulated.source.contains(") = false;")
+                && emulated.source.contains("if (!(")
+                && emulated.source.contains("discard_fragment()"),
             "{}",
             emulated.source
         );
         assert!(
-            !native.source.contains("continue_execution"),
+            !native.source.contains("thread bool* "),
             "{}",
             native.source
         );
@@ -3888,8 +4017,19 @@ fn cs(@builtin(local_invocation_index) i: u32) {
             },
         ] {
             let output = workaround_msl(&program, "cs", flags);
+            // Buffer-size metadata reserves a slot for all three cases. The
+            // kernel takes the immediate buffer only when the workaround uses it.
+            let immediate_slot = output.immediate_slot.expect("storage buffer size slot");
             assert_eq!(
-                output.source.contains(".tint_non_constant_zero"),
+                output
+                    .source
+                    .contains(&format!("[[buffer({immediate_slot})]]")),
+                flags.fix_u32_div_mod,
+                "{}",
+                output.source
+            );
+            assert_eq!(
+                msl_division_reads_immediate_zero(&output.source),
                 flags.fix_u32_div_mod,
                 "{}",
                 output.source
@@ -4139,7 +4279,7 @@ var<immediate> params: vec4f;
             assert!(on.immediate_block_size >= 4);
             if entry != "cs" {
                 assert!(
-                    on.source.contains("tint_non_constant_zero"),
+                    msl_division_reads_immediate_zero(&on.source),
                     "{}",
                     on.source
                 );
@@ -5941,11 +6081,6 @@ fn cs() {
                 Default::default(),
             )
             .unwrap();
-        assert!(
-            msl.source.contains("tint_storage_buffer_sizes"),
-            "MSL:\n{}",
-            msl.source
-        );
         // A sizes-only stage has no separate sizes binding: everything goes
         // through the immediate block at the reported slot.
         let slot = msl
@@ -5958,6 +6093,13 @@ fn cs() {
         );
         assert_eq!(msl.buffer_sizes_offset, Some(4));
         assert_eq!(msl.immediate_block_size, 16);
+        let sizes = msl_struct_member(&msl.source, "/* 0x0004 */ array<uint, 1> ")
+            .unwrap_or_else(|| panic!("missing buffer size member:\n{}", msl.source));
+        assert!(
+            msl.source.contains(&format!(".{sizes}[0u] - 0u) / 4u")),
+            "MSL:\n{}",
+            msl.source
+        );
         assert_eq!(
             msl.buffer_size_bindings,
             vec![MslBufferSizeBinding {
@@ -7204,9 +7346,11 @@ fn vs(i: VIn) -> @builtin(position) vec4f {
 
         assert!(default_msl.contains("stage_in"), "MSL:\n{default_msl}");
         assert!(!pulling_msl.contains("stage_in"), "MSL:\n{pulling_msl}");
+        let sizes = msl_struct_member(&pulling_msl, "/* 0x0004 */ array<uint, 1> ")
+            .unwrap_or_else(|| panic!("missing buffer size member:\n{pulling_msl}"));
         assert!(
             pulling_msl.contains("[[buffer(0)]]")
-                && pulling_msl.contains("tint_storage_buffer_sizes"),
+                && pulling_msl.contains(&format!(".{sizes}[0u] / 4u")),
             "MSL:\n{pulling_msl}"
         );
         assert_ne!(pulling_msl, default_msl);
@@ -7639,7 +7783,8 @@ fn user_only() {{ let v = params; _ = v; }}
         assert_eq!(msl.immediate_block_size, 0);
         assert_eq!(msl.buffer_sizes_offset, None);
         assert!(
-            !msl.source.contains("tint_immediate"),
+            !msl.source.contains("[[buffer(")
+                && msl_struct_member(&msl.source, "/* 0x0000 */ uint ").is_none(),
             "MSL:\n{}",
             msl.source
         );
@@ -7707,15 +7852,11 @@ fn vs(@location(0) p: vec4f) -> @builtin(position) vec4f {
         // N = 2 storage + 2 vertex: 4 + 4 * 4 rounds up to 32.
         assert_eq!(msl.buffer_sizes_offset, Some(4));
         assert_eq!(msl.immediate_block_size, 32);
-        assert!(
-            msl.source
-                .contains("array<uint, 4> tint_storage_buffer_sizes"),
-            "MSL:\n{}",
-            msl.source
-        );
+        let sizes = msl_struct_member(&msl.source, "/* 0x0004 */ array<uint, 4> ")
+            .unwrap_or_else(|| panic!("missing buffer size member:\n{}", msl.source));
         // The used vertex buffer is at index `num_storage + 0`.
         assert!(
-            msl.source.contains("tint_storage_buffer_sizes[2u] / 4u"),
+            msl.source.contains(&format!(".{sizes}[2u] / 4u")),
             "MSL:\n{}",
             msl.source
         );

@@ -3192,7 +3192,7 @@ var<workgroup> sink: atomic<u32>;
                 HalShaderSource::MslWithBufferSizes {
                     source, buffer_size_bindings, immediates, ..
                 } if buffer_size_bindings.is_empty()
-                    && source.contains("tint_non_constant_zero") == enabled
+                    && msl_division_reads_immediate_zero(&source) == enabled
                     && immediates.is_some() == enabled
                     && immediates.is_none_or(|block| block.user_size == 0
                         && block.block_size > 0 && block.buffer_sizes_offset.is_none()
